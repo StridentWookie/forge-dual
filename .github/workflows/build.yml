@@ -1,0 +1,110 @@
+name: Build Forge Dual
+
+# Every Monday: take the latest official Forge, apply the Forge Dual patch, build a signed APK
+# and publish it as a GitHub release that Obtainium can track.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["patches/**", ".github/workflows/build.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out Forge Dual patches
+        uses: actions/checkout@v4
+
+      - name: Check out the latest official Forge
+        uses: actions/checkout@v4
+        with:
+          repository: Card-Forge/forge
+          ref: master
+          path: forge
+          fetch-depth: 1
+
+      - name: Decide whether a new build is needed
+        id: ver
+        run: |
+          UP=$(git -C forge rev-parse --short=8 HEAD)
+          PATCH=$(sha256sum patches/forge-dual.patch | cut -c1-8)
+          TAG="dual-$(date -u +%Y.%m.%d)-${UP}-${PATCH}"
+          echo "up=$UP" >> "$GITHUB_OUTPUT"
+          echo "upfull=$(git -C forge rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # skip if this exact Forge commit + patch was already released (manual runs always build)
+          if [ "${{ github.event_name }}" = "schedule" ] && git ls-remote --tags origin | grep -q -- "-${UP}-${PATCH}$"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply the Forge Dual patch
+        if: steps.ver.outputs.skip == 'false'
+        working-directory: forge
+        run: |
+          git apply --whitespace=nowarn ../patches/forge-dual.patch \
+            || { echo "::error::The Forge Dual patch no longer applies to the latest Forge. The previous release keeps working; the patch needs updating."; exit 1; }
+
+      - name: Set up Java 17
+        if: steps.ver.outputs.skip == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Install Forge's Android Maven plugin and SDK parts
+        if: steps.ver.outputs.skip == 'false'
+        run: |
+          D=~/.m2/repository/com/simpligility/maven/plugins/android-maven-plugin/4.6.2
+          mkdir -p "$D"
+          curl -sSL -o "$D/android-maven-plugin-4.6.2.jar" https://github.com/Card-Forge/android-maven-plugin/releases/download/4.6.2/android-maven-plugin-4.6.2.jar
+          curl -sSL -o "$D/android-maven-plugin-4.6.2.pom" https://github.com/Card-Forge/android-maven-plugin/releases/download/4.6.2/android-maven-plugin-4.6.2.pom
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      - name: Build
+        if: steps.ver.outputs.skip == 'false'
+        working-directory: forge
+        run: |
+          export _JAVA_OPTIONS="-Xmx3g"
+          mvn -B -q -pl forge-gui-android -am -P android-dev-build -Dapp.id.dev=forge.app.dual \
+            -Dandroid.sdk.path="$ANDROID_HOME" -DskipTests -Dmaven.test.skip=true -Dcheckstyle.skip install
+
+      - name: Sign with the Forge Dual key
+        if: steps.ver.outputs.skip == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          IN=$(ls forge/forge-gui-android/target/forge-dev-android-*.apk | grep -v -e aligned -e Signed | head -1)
+          echo "$KEYSTORE_BASE64" | base64 -d > forge-dual.jks
+          "$BT/zipalign" -p -f 4 "$IN" aligned.apk
+          OUT="ForgeDual-${{ steps.ver.outputs.tag }}.apk"
+          "$BT/apksigner" sign --ks forge-dual.jks --ks-key-alias forgedual \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out "$OUT" aligned.apk
+          "$BT/apksigner" verify "$OUT"
+          rm -f forge-dual.jks
+          echo "APK=$OUT" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        if: steps.ver.outputs.skip == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Forge Dual ${{ steps.ver.outputs.tag }}
+          files: ${{ env.APK }}
+          body: |
+            Forge Dual built from official Forge commit [${{ steps.ver.outputs.up }}](https://github.com/Card-Forge/forge/commit/${{ steps.ver.outputs.upfull }}) with `patches/forge-dual.patch` from this repository.
+            Source: Forge (GPL-3.0) at that commit plus the patch in this repository.

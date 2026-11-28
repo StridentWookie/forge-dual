@@ -1,0 +1,2850 @@
+diff --git a/forge-gui-android/pom.xml b/forge-gui-android/pom.xml
+index f532b9dd..d053d444 100644
+--- a/forge-gui-android/pom.xml
++++ b/forge-gui-android/pom.xml
+@@ -825,7 +825,7 @@
+                                 </goals>
+                                 <configuration>
+                                     <versionCodeUpdateFromVersion>false</versionCodeUpdateFromVersion>
+-                                    <manifestApplicationLabel>Forge (dev)</manifestApplicationLabel>
++                                    <manifestApplicationLabel>Forge Dual</manifestApplicationLabel>
+                                     <manifestProviderAuthorities>
+                                         <io.sentry.android.core.SentryInitProvider>${app.id.dev}.SentryInitProvider</io.sentry.android.core.SentryInitProvider>
+                                         <io.sentry.android.core.SentryPerformanceProvider>${app.id.dev}.SentryPerformanceProvider</io.sentry.android.core.SentryPerformanceProvider>
+diff --git a/forge-gui-android/res/values/strings.xml b/forge-gui-android/res/values/strings.xml
+index 3a47e731..08cd5fd7 100644
+--- a/forge-gui-android/res/values/strings.xml
++++ b/forge-gui-android/res/values/strings.xml
+@@ -1,4 +1,4 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Forge</string>
++    <string name="app_name">Forge Dual</string>
+ </resources>
+\ No newline at end of file
+diff --git a/forge-gui-android/src/forge/app/HandPresentation.java b/forge-gui-android/src/forge/app/HandPresentation.java
+new file mode 100644
+index 00000000..a2c38e75
+--- /dev/null
++++ b/forge-gui-android/src/forge/app/HandPresentation.java
+@@ -0,0 +1,2424 @@
++package forge.app;
++
++import android.app.Presentation;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.RectF;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.text.Layout;
++import android.text.StaticLayout;
++import android.text.TextPaint;
++import android.text.TextUtils;
++import android.util.LruCache;
++import android.view.Display;
++import android.view.GestureDetector;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.webkit.CookieManager;
++import android.webkit.JavascriptInterface;
++import android.webkit.URLUtil;
++import android.webkit.WebSettings;
++import android.webkit.WebView;
++import android.webkit.WebViewClient;
++import android.content.ClipData;
++import android.content.ClipboardManager;
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++
++import com.badlogic.gdx.Gdx;
++import com.google.common.collect.Multiset;
++
++import java.io.File;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.Random;
++
++import forge.ImageKeys;
++import forge.assets.ImageCache;
++import forge.game.GameLogEntry;
++import forge.game.GameLogVerbosity;
++import forge.game.GameView;
++import forge.game.card.CardView;
++import forge.game.card.CounterType;
++import forge.game.player.PlayerView;
++import forge.game.spellability.StackItemView;
++import forge.screens.match.MatchController;
++import forge.screens.match.MatchScreen;
++import forge.screens.match.views.DualScreenFlags;
++import forge.screens.match.views.VPrompt;
++import forge.toolbox.FButton;
++import forge.Forge;
++import forge.screens.FScreen;
++import forge.screens.LaunchScreen;
++import forge.screens.home.HomeScreen;
++import forge.screens.home.NewGameMenu;
++import forge.screens.constructed.ConstructedScreen;
++import forge.screens.home.AdventureScreen;
++import forge.deck.Deck;
++import forge.deck.DeckSection;
++import forge.deck.FDeckEditor;
++import forge.card.CardRules;
++import forge.card.CardType;
++import forge.card.ColorSet;
++import forge.item.PaperCard;
++import forge.game.GameType;
++import forge.deck.DeckFormat;
++import forge.deck.DeckUrlLoader;
++import forge.model.FModel;
++import forge.util.storage.IStorage;
++import forge.toolbox.FOverlay;
++import forge.toolbox.FDialog;
++import forge.toolbox.FOptionPane;
++import forge.toolbox.FChoiceList;
++import forge.toolbox.ListChooser;
++import forge.toolbox.FDisplayObject;
++import forge.screens.match.winlose.ViewWinLose;
++import forge.game.card.IHasCardView;
++import android.view.KeyEvent;
++import java.util.Map;
++import forge.util.ThreadUtil;
++
++/**
++ * Forge Dual: the secondary (bottom) screen during a match.
++ *
++ *  - table strip: every player's life, cards in hand, commander damage taken, counters
++ *  - tabs: Hand / Command / Graveyard / Exile / Stack / Log / Options
++ *  - prompt bar: Forge's current message with the same OK / Cancel (and Undo) buttons as the main screen
++ *  - inspector: long-press a card here, or zoom a card on the main screen, to see it large here
++ *
++ * Tapping a card here does exactly what tapping it on the main screen does.
++ */
++public class HandPresentation extends Presentation {
++    private static final float CARD_RATIO = 680f / 488f; // height / width
++    private static final long POLL_MS = 200;
++    private static final String PREFS = "forge_dual";
++    private static final String PREF_HIDE_TOP_HAND = "hide_top_hand";
++    private static final String PREF_MIRROR_ZOOM = "mirror_zoom";
++    private static final String PREF_SKIP_AI_WARNING = "skip_ai_warning";
++    private static final String PREF_SORT_HAND = "sort_hand";
++
++    // ================================================================ pop-up mirroring
++
++    /** A copy of the pop-up showing on the main screen, taken on Forge's thread. */
++    private static final class DialogSnap {
++        Object ref;
++        boolean winLose;
++        String title = "", message = "";
++        CardView card;
++        final List<String> buttons = new ArrayList<>();
++        final List<Boolean> enabled = new ArrayList<>();
++        final List<String> items = new ArrayList<>();
++        final List<CardView> itemCards = new ArrayList<>();
++        final List<Boolean> selected = new ArrayList<>();
++        int maxChoices;
++        String key() {
++            return System.identityHashCode(ref) + title + message + buttons + enabled + items.size() + selected;
++        }
++    }
++
++    private volatile DialogSnap dialog;
++    private int dialogSeenVersion = -1;
++    private long dialogSnapAt = 0;
++    private String aiWarning;
++
++    private static CardView asCard(Object o) {
++        try {
++            if (o instanceof CardView) return (CardView) o;
++            if (o instanceof IHasCardView) return ((IHasCardView) o).getCardView();
++            if (o instanceof PaperCard) return CardView.getCardForUi((PaperCard) o);
++        } catch (Throwable ignored) {}
++        return null;
++    }
++
++    /** Runs on Forge's thread. */
++    private DialogSnap snapDialog() {
++        if (!(Forge.getCurrentScreen() instanceof MatchScreen)) return null;
++        FOverlay top = FOverlay.getTopOverlay();
++        if (top == null || !top.isVisible()) return null;
++        DialogSnap d = new DialogSnap();
++        d.ref = top;
++        if (top instanceof ViewWinLose) {
++            ViewWinLose v = (ViewWinLose) top;
++            d.winLose = true;
++            d.title = "Game over";
++            for (FButton b : new FButton[] {v.getBtnContinue(), v.getBtnRestart(), v.getBtnQuit()}) {
++                if (b == null || !b.isVisible()) continue;
++                d.buttons.add(b.getText());
++                d.enabled.add(b.isEnabled());
++            }
++            try {
++                GameView gv = MatchController.instance.getGameView();
++                if (gv != null && gv.getWinningPlayerName() != null) d.title = gv.getWinningPlayerName() + " won";
++            } catch (Throwable ignored) {}
++            return d;
++        }
++        if (!(top instanceof FDialog)) return null;
++        FDialog fd = (FDialog) top;
++        d.title = fd.dualTitle() == null ? "" : fd.dualTitle();
++        for (int i = 0; i < fd.dualButtonCount(); i++) {
++            FButton b = fd.dualButton(i);
++            d.buttons.add(b == null ? "" : b.getText());
++            d.enabled.add(b != null && b.isEnabled());
++        }
++        if (top instanceof FOptionPane) {
++            FOptionPane op = (FOptionPane) top;
++            String m = op.dualMessage();
++            d.message = m == null ? "" : m;
++            d.card = op.dualCard;
++            FDisplayObject obj = op.dualDisplayObj();
++            if (obj instanceof ListChooser) {
++                FChoiceList<?> lst = ((ListChooser<?>) obj).dualList();
++                d.maxChoices = lst.getMaxChoices();
++                for (int i = 0; i < lst.getCount(); i++) {
++                    d.items.add(lst.dualText(i));
++                    d.itemCards.add(asCard(lst.getItemAt(i)));
++                    d.selected.add(lst.dualIsSelected(i));
++                }
++            }
++        }
++        return d;
++    }
++
++    /** Called from the poll loop (UI thread): refresh the dialog copy when something changed. */
++    private void pollDialog() {
++        int v = DualScreenFlags.overlayVersion;
++        long now = System.currentTimeMillis();
++        boolean open = dialog != null;
++        if (v == dialogSeenVersion && !(open && now - dialogSnapAt > 400)) return;
++        dialogSeenVersion = v;
++        dialogSnapAt = now;
++        if (Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> {
++            DialogSnap d = null;
++            try { d = snapDialog(); } catch (Throwable ignored) {}
++            // optional: wave through the "AI can't play these cards well" notice
++            try {
++                if (d != null && prefs.getBoolean(PREF_SKIP_AI_WARNING, false)) {
++                    if (aiWarning == null) aiWarning = Forge.getLocalizer().getMessage("lblAICantPlayCards");
++                    String all = d.title + " " + d.message;
++                    if (aiWarning != null && all.contains(aiWarning) && d.ref instanceof FDialog) {
++                        FButton b = ((FDialog) d.ref).dualButton(0);
++                        if (b != null && b.isEnabled()) { b.trigger(); d = null; }
++                    }
++                }
++            } catch (Throwable ignored) {}
++            final DialogSnap fd = d;
++            handler.post(() -> {
++                String before = dialog == null ? "" : dialog.key();
++                dialog = fd;
++                String after = fd == null ? "" : fd.key();
++                if (!before.equals(after)) {
++                    if (fd == null || !before.isEmpty() && fd.ref != null && !before.startsWith(String.valueOf(System.identityHashCode(fd.ref)))) {
++                        view.dialogCursor = 0;
++                        view.dialogScroll = 0;
++                    }
++                    view.invalidate();
++                }
++            });
++        });
++    }
++
++    private void pressDialogButton(DialogSnap d, int index) {
++        if (d == null || Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> {
++            try {
++                if (FOverlay.getTopOverlay() != d.ref) return;
++                FButton b = null;
++                if (d.ref instanceof ViewWinLose) {
++                    ViewWinLose v = (ViewWinLose) d.ref;
++                    List<FButton> vis = new ArrayList<>();
++                    for (FButton x : new FButton[] {v.getBtnContinue(), v.getBtnRestart(), v.getBtnQuit()}) if (x != null && x.isVisible()) vis.add(x);
++                    if (index < vis.size()) b = vis.get(index);
++                } else if (d.ref instanceof FDialog) {
++                    b = ((FDialog) d.ref).dualButton(index);
++                }
++                if (b != null && b.isEnabled()) b.trigger();
++                Gdx.graphics.requestRendering();
++            } catch (Throwable ignored) {}
++            dialogSeenVersion = -1;
++        });
++    }
++
++    private void toggleDialogItem(DialogSnap d, int index) {
++        if (d == null || Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> {
++            try {
++                if (FOverlay.getTopOverlay() != d.ref || !(d.ref instanceof FOptionPane)) return;
++                FDisplayObject obj = ((FOptionPane) d.ref).dualDisplayObj();
++                if (obj instanceof ListChooser) ((ListChooser<?>) obj).dualList().dualToggle(index);
++                Gdx.graphics.requestRendering();
++            } catch (Throwable ignored) {}
++            dialogSeenVersion = -1;
++        });
++    }
++
++    // ================================================================ controller
++
++    /** Handles a controller button (Android/libGDX key code). Returns true if the second screen used it. */
++    private boolean onPadButton(int key) {
++        if (!view.inGame && dialog == null) return false;
++        handler.post(() -> view.onPad(key));
++        switch (key) {
++            case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_BUTTON_X:
++            case KeyEvent.KEYCODE_BUTTON_Y: case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1:
++            case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN: case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
++                return true;
++            default:
++                return false; // L2 / R2 keep Forge's own OK / Cancel
++        }
++    }
++
++    @Override
++    public boolean dispatchKeyEvent(KeyEvent event) {
++        // when the bottom screen has focus, controller buttons arrive here instead of in Forge
++        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && !imp.active) {
++            int k = event.getKeyCode();
++            if (k == KeyEvent.KEYCODE_BUTTON_L2) { if (view.inGame) { pressButton(true); return true; } }
++            if (k == KeyEvent.KEYCODE_BUTTON_R2) { if (view.inGame) { pressButton(false); return true; } }
++            if (onPadButton(k)) return true;
++        } else if (event.getAction() == KeyEvent.ACTION_UP && !imp.active) {
++            int k = event.getKeyCode();
++            if (k >= KeyEvent.KEYCODE_DPAD_UP && k <= KeyEvent.KEYCODE_DPAD_RIGHT || k >= KeyEvent.KEYCODE_BUTTON_A && k <= KeyEvent.KEYCODE_BUTTON_R2) return true;
++        }
++        return super.dispatchKeyEvent(event);
++    }
++
++    private enum Tab {
++        HAND("Hand"), COMMAND("Command"), GRAVE("Graveyard"), EXILE("Exile"), STACK("Stack"), LOG("Log"), OPTIONS("Options");
++        final String label;
++        Tab(String label) { this.label = label; }
++    }
++
++    private final DualView view;
++    private final SharedPreferences prefs;
++    private final Handler handler = new Handler(Looper.getMainLooper());
++    private final ExecutorService decoder = Executors.newSingleThreadExecutor();
++    private final LruCache<String, Bitmap> bitmaps = new LruCache<String, Bitmap>(96 * 1024 * 1024) {
++        @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
++    };
++    private final Set<String> pending = new HashSet<>();
++    private final Set<String> missing = new HashSet<>();
++    private long lastMissingRetry = 0;
++    private boolean running = false;
++
++    public HandPresentation(Context outerContext, Display display) {
++        super(outerContext, display);
++        prefs = outerContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++        DualScreenFlags.hideTopHand = prefs.getBoolean(PREF_HIDE_TOP_HAND, false);
++        view = new DualView(getContext());
++    }
++
++    private FrameLayout root;
++    private WebView web;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        root = new FrameLayout(getContext());
++        root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++        setContentView(root);
++        try {
++            ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
++            if (cm != null) cm.addPrimaryClipChangedListener(() -> handler.post(this::checkClipboard));
++        } catch (Throwable ignored) {}
++    }
++
++    // ================================================================ deck importer (browser on the second screen)
++
++    private static final String MOXFIELD = "https://moxfield.com/";
++    private static final String ARCHIDEKT = "https://archidekt.com/";
++
++    /** Everything the import panel shows. Only touched on the main (UI) thread. */
++    private final class ImportState {
++        boolean active;
++        String foundText, foundName = "", foundFrom = "";
++        int foundCards;
++        boolean foundHasCommander;
++        String status = "";
++        boolean busy;
++        boolean showFiles;
++        List<File> files = new ArrayList<>();
++        // commander picker
++        Deck pendingDeck;
++        List<PaperCard> candidates = new ArrayList<>();
++        List<CardView> candidateViews = new ArrayList<>();
++        String lastClip = "";
++    }
++    private final ImportState imp = new ImportState();
++
++    private void layoutWeb() {
++        if (web == null) return;
++        int hh = view.getHeight();
++        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) web.getLayoutParams();
++        lp.topMargin = (int) (hh * 0.10f);
++        lp.bottomMargin = (int) (hh * 0.17f);
++        web.setLayoutParams(lp);
++    }
++
++    private void ensureWeb() {
++        if (web != null) return;
++        web = new WebView(getContext());
++        WebSettings ws = web.getSettings();
++        ws.setJavaScriptEnabled(true);
++        ws.setDomStorageEnabled(true);
++        ws.setSupportMultipleWindows(false);
++        ws.setLoadWithOverviewMode(true);
++        ws.setUseWideViewPort(true);
++        CookieManager.getInstance().setAcceptCookie(true);
++        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
++        web.setWebViewClient(new WebViewClient() {
++            @Override public void onPageFinished(WebView v, String url) { view.invalidate(); }
++        });
++        web.addJavascriptInterface(new Object() {
++            @JavascriptInterface public void onText(String text, String name) {
++                handler.post(() -> offerText(text, name, "download"));
++            }
++        }, "ForgeDual");
++        web.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) -> {
++            String fname = URLUtil.guessFileName(url, contentDisposition, mimeType);
++            if (url.startsWith("blob:")) {
++                String js = "(function(){fetch('" + url.replace("'", "\\'") + "').then(function(r){return r.text();})"
++                        + ".then(function(t){ForgeDual.onText(t,'" + fname.replace("'", "") + "');});})();";
++                web.evaluateJavascript(js, null);
++            } else if (url.startsWith("data:")) {
++                try {
++                    String payload = url.substring(url.indexOf(',') + 1);
++                    String txt = url.contains(";base64,")
++                            ? new String(android.util.Base64.decode(payload, android.util.Base64.DEFAULT), StandardCharsets.UTF_8)
++                            : java.net.URLDecoder.decode(payload, "UTF-8");
++                    offerText(txt, fname, "download");
++                } catch (Throwable t) { imp.status = "Couldn't read that download."; view.invalidate(); }
++            } else {
++                String cookies = CookieManager.getInstance().getCookie(url);
++                new Thread(() -> {
++                    try {
++                        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
++                        c.setRequestProperty("User-Agent", userAgent);
++                        if (cookies != null) c.setRequestProperty("Cookie", cookies);
++                        String txt = readAll(c.getInputStream());
++                        handler.post(() -> offerText(txt, fname, "download"));
++                    } catch (Throwable t) {
++                        handler.post(() -> { imp.status = "Couldn't download that file."; view.invalidate(); });
++                    }
++                }).start();
++            }
++        });
++        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
++        root.addView(web, lp);
++        layoutWeb();
++    }
++
++    private static String readAll(java.io.InputStream in) throws java.io.IOException {
++        StringBuilder sb = new StringBuilder();
++        try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
++            String line;
++            while ((line = r.readLine()) != null) sb.append(line).append('\n');
++        }
++        return sb.toString();
++    }
++
++    private void openImport(String url) {
++        ensureWeb();
++        imp.active = true;
++        imp.showFiles = false;
++        web.setVisibility(View.VISIBLE);
++        if (url != null) web.loadUrl(url);
++        layoutWeb();
++        checkClipboard();
++        view.invalidate();
++    }
++
++    private void closeImport() {
++        imp.active = false;
++        imp.showFiles = false;
++        imp.pendingDeck = null;
++        if (web != null) web.setVisibility(View.GONE);
++        view.invalidate();
++    }
++
++    private void showWebForState() {
++        if (web == null) return;
++        boolean show = imp.active && !imp.showFiles && imp.pendingDeck == null;
++        web.setVisibility(show ? View.VISIBLE : View.GONE);
++    }
++
++    /** Lines like "1 Sol Ring", "1x Sol Ring (CMM) 400", "4 Island". */
++    private static final java.util.regex.Pattern CARD_LINE = java.util.regex.Pattern.compile("^\\s*(\\d+)x?\\s+\\S.*");
++
++    private static int countCards(String text) {
++        if (text == null) return 0;
++        int lines = 0, cards = 0;
++        for (String line : text.split("\n")) {
++            java.util.regex.Matcher m = CARD_LINE.matcher(line);
++            if (m.matches()) {
++                lines++;
++                try { cards += Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
++            }
++        }
++        return lines >= 5 ? cards : 0;
++    }
++
++    private static boolean mentionsCommander(String text) {
++        for (String line : text.split("\n")) {
++            String l = line.trim().toLowerCase();
++            if (l.equals("commander") || l.startsWith("commander:") || l.equals("// commander") || l.startsWith("commander (")) return true;
++        }
++        return false;
++    }
++
++    private void offerText(String text, String nameHint, String from) {
++        int n = countCards(text);
++        if (n == 0) {
++            if (!"clipboard".equals(from)) { imp.status = "That didn't look like a decklist."; view.invalidate(); }
++            return;
++        }
++        imp.foundText = text;
++        imp.foundCards = n;
++        imp.foundHasCommander = mentionsCommander(text);
++        imp.foundFrom = from;
++        String name = guessDeckName(nameHint);
++        imp.foundName = name;
++        imp.status = "";
++        imp.showFiles = false;
++        showWebForState();
++        view.invalidate();
++    }
++
++    private String guessDeckName(String hint) {
++        // a downloaded or opened file is named after the deck; only fall back to the page title for copied text
++        if (hint != null && !hint.isEmpty() && !"clipboard".equals(hint)) {
++            String fromFile = hint.replaceAll("(?i)\\.(txt|dck|dec)$", "").replace('_', ' ').trim();
++            if (!fromFile.isEmpty() && !fromFile.equalsIgnoreCase("download")) return fromFile;
++        }
++        String t = null;
++        try { if (web != null) t = web.getTitle(); } catch (Throwable ignored) {}
++        if (t != null && !t.isEmpty() && !t.toLowerCase().startsWith("moxfield") && !t.toLowerCase().startsWith("archidekt")) {
++            int cut = t.indexOf(" // ");
++            if (cut < 0) cut = t.indexOf(" - ");
++            if (cut < 0) cut = t.indexOf(" | ");
++            if (cut > 0) t = t.substring(0, cut);
++            return t.trim();
++        }
++        if (hint != null && !hint.isEmpty() && !"clipboard".equals(hint)) {
++            return hint.replaceAll("\\.(txt|dck|dec)$", "").replace('_', ' ').trim();
++        }
++        return "Imported deck";
++    }
++
++    private void checkClipboard() {
++        if (!imp.active) return;
++        try {
++            ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
++            if (cm == null || !cm.hasPrimaryClip()) return;
++            ClipData clip = cm.getPrimaryClip();
++            if (clip == null || clip.getItemCount() == 0) return;
++            CharSequence cs = clip.getItemAt(0).coerceToText(getContext());
++            String txt = cs == null ? "" : cs.toString();
++            if (txt.equals(imp.lastClip)) return;
++            imp.lastClip = txt;
++            String trimmed = txt.trim();
++            if (trimmed.matches("(?i)https?://(www\\.)?archidekt\\.com/decks/\\S+")) {
++                loadArchidekt(trimmed);
++            } else if (trimmed.matches("(?i)https?://(www\\.)?moxfield\\.com/decks/\\S+")) {
++                openImport(trimmed);
++                imp.status = "Opened your Moxfield link. Use the deck's Export option to copy or download the list.";
++            } else {
++                offerText(txt, "clipboard", "clipboard");
++            }
++        } catch (Throwable ignored) {}
++    }
++
++    private void loadArchidekt(String url) {
++        imp.busy = true;
++        imp.status = "Fetching the Archidekt deck\u2026";
++        view.invalidate();
++        new Thread(() -> {
++            try {
++                String txt = DeckUrlLoader.loadImportText(url);
++                handler.post(() -> { imp.busy = false; offerText(txt, "Archidekt deck", "Archidekt"); });
++            } catch (Throwable t) {
++                handler.post(() -> { imp.busy = false; imp.status = "Couldn't fetch that Archidekt deck: " + t.getMessage(); view.invalidate(); });
++            }
++        }).start();
++    }
++
++    private void listDownloads() {
++        List<File> out = new ArrayList<>();
++        try {
++            File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
++            File[] fs = dir.listFiles((d, n) -> n.toLowerCase().matches(".*\\.(txt|dck|dec)$"));
++            if (fs != null) {
++                Arrays.sort(fs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
++                for (int i = 0; i < fs.length && i < 8; i++) out.add(fs[i]);
++            }
++        } catch (Throwable ignored) {}
++        imp.files = out;
++        imp.showFiles = true;
++        showWebForState();
++        view.invalidate();
++    }
++
++    private void openFile(File f) {
++        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
++            offerText(readAll(in), f.getName(), "file");
++        } catch (Throwable t) {
++            imp.status = "Couldn't open " + f.getName();
++            view.invalidate();
++        }
++    }
++
++    /** Parse and save on Forge's own thread; ask which card is the commander if the list doesn't say. */
++    private void importFound(boolean commander) {
++        final String text = imp.foundText, name = imp.foundName;
++        if (text == null || Gdx.app == null) return;
++        imp.busy = true;
++        imp.status = "Importing\u2026";
++        view.invalidate();
++        Gdx.app.postRunnable(() -> {
++            List<String> skipped = new ArrayList<>();
++            Deck deck = null;
++            String err = null;
++            try { deck = DeckUrlLoader.importDecklistText(name, text, skipped); } catch (Throwable t) { err = t.getMessage(); }
++            final Deck d = deck;
++            final String e = err;
++            if (d == null) {
++                handler.post(() -> { imp.busy = false; imp.status = "Import failed" + (e == null ? "" : ": " + e); view.invalidate(); });
++                return;
++            }
++            boolean hasCmd = d.has(DeckSection.Commander) && d.get(DeckSection.Commander).countAll() > 0;
++            if (commander && !hasCmd) {
++                List<PaperCard> cands = new ArrayList<>();
++                for (Map.Entry<PaperCard, Integer> en : d.getMain()) {
++                    try { if (DeckFormat.Commander.isLegalCommander(en.getKey().getRules())) cands.add(en.getKey()); } catch (Throwable ignored) {}
++                }
++                List<CardView> views = new ArrayList<>();
++                for (PaperCard pc : cands) { try { views.add(CardView.getCardForUi(pc)); } catch (Throwable ignored) {} }
++                handler.post(() -> {
++                    imp.busy = false;
++                    imp.pendingDeck = d;
++                    imp.candidates = cands;
++                    imp.candidateViews = views;
++                    imp.status = skippedNote(skipped);
++                    showWebForState();
++                    view.invalidate();
++                });
++                return;
++            }
++            saveDeck(d, commander, skipped);
++        });
++    }
++
++    private String skippedNote(List<String> skipped) {
++        if (skipped == null || skipped.isEmpty()) return "";
++        StringBuilder sb = new StringBuilder(skipped.size() + " line" + (skipped.size() == 1 ? "" : "s") + " Forge didn't recognise: ");
++        for (int i = 0; i < skipped.size() && i < 4; i++) sb.append(i > 0 ? ", " : "").append(skipped.get(i));
++        if (skipped.size() > 4) sb.append("\u2026");
++        return sb.toString();
++    }
++
++    private void chooseCommander(PaperCard pc) {
++        final Deck d = imp.pendingDeck;
++        if (d == null || Gdx.app == null) return;
++        imp.pendingDeck = null;
++        imp.busy = true;
++        view.invalidate();
++        Gdx.app.postRunnable(() -> {
++            try {
++                d.getMain().remove(pc, 1);
++                d.getOrCreate(DeckSection.Commander).add(pc, 1);
++            } catch (Throwable ignored) {}
++            saveDeck(d, true, null);
++        });
++    }
++
++    /** Runs on Forge's thread. */
++    private void saveDeck(Deck d, boolean commander, List<String> skipped) {
++        String msg;
++        try {
++            IStorage<Deck> store = commander ? FModel.getDecks().getCommander() : FModel.getDecks().getConstructed();
++            String base = d.getName(), n = base;
++            for (int i = 2; store.contains(n); i++) n = base + " (" + i + ")";
++            if (!n.equals(base)) d.setName(n);
++            store.add(d);
++            int total = d.getMain().countAll() + (d.has(DeckSection.Commander) ? d.get(DeckSection.Commander).countAll() : 0);
++            msg = "Saved \u201c" + n + "\u201d to your " + (commander ? "Commander" : "Constructed") + " decks (" + total + " cards).";
++            String note = skippedNote(skipped);
++            if (!note.isEmpty()) msg += "  " + note;
++        } catch (Throwable t) {
++            msg = "Couldn't save the deck: " + t.getMessage();
++        }
++        final String m = msg;
++        handler.post(() -> {
++            imp.busy = false;
++            imp.foundText = null;
++            imp.status = m;
++            showWebForState();
++            view.invalidate();
++        });
++    }
++
++    @Override
++    protected void onStart() {
++        super.onStart();
++        running = true;
++        DualScreenFlags.gamepad = this::onPadButton;
++        handler.post(poll);
++    }
++
++    @Override
++    protected void onStop() {
++        running = false;
++        handler.removeCallbacks(poll);
++        super.onStop();
++    }
++
++    public void release() {
++        DualScreenFlags.gamepad = null;
++        running = false;
++        handler.removeCallbacks(poll);
++        decoder.shutdownNow();
++        bitmaps.evictAll();
++    }
++
++    private final Runnable poll = new Runnable() {
++        @Override public void run() {
++            if (!running) return;
++            try { view.refresh(); } catch (Throwable ignored) {}
++            if (imp.active) { try { checkClipboard(); } catch (Throwable ignored) {} }
++            try { pollDialog(); } catch (Throwable ignored) {}
++            handler.postDelayed(this, POLL_MS);
++        }
++    };
++
++    // ================================================================ game data (read-only snapshots)
++
++    private static Set<PlayerView> localPlayers() {
++        try { return MatchController.instance.getLocalPlayers(); } catch (Throwable t) { return null; }
++    }
++
++    private static GameView liveGame() {
++        try {
++            GameView gv = MatchController.instance.getGameView();
++            if (gv == null || gv.isGameOver()) return null;
++            return gv;
++        } catch (Throwable t) {
++            return null;
++        }
++    }
++
++    private static PlayerView me() {
++        try {
++            PlayerView p = MatchController.instance.getCurrentPlayer();
++            if (p == null) {
++                Set<PlayerView> lp = localPlayers();
++                if (lp != null && !lp.isEmpty()) p = lp.iterator().next();
++            }
++            return p;
++        } catch (Throwable t) {
++            return null;
++        }
++    }
++
++    private static VPrompt prompt() {
++        try {
++            MatchScreen s = MatchController.getView();
++            return s == null ? null : s.getActivePrompt();
++        } catch (Throwable t) {
++            return null;
++        }
++    }
++
++    private static String imageKey(CardView c) {
++        try { return c.getCurrentState().getImageKey(localPlayers()); } catch (Throwable t) { return null; }
++    }
++
++    private static <T> List<T> copy(Iterable<T> it) {
++        List<T> out = new ArrayList<>();
++        if (it == null) return out;
++        try { for (T t : it) out.add(t); } catch (Throwable ignored) {}
++        return out;
++    }
++
++    private static boolean selecting() {
++        try { return MatchController.instance.isSelecting(); } catch (Throwable t) { return false; }
++    }
++
++    private static boolean selectable(CardView c) {
++        try { return MatchController.instance.isSelectable(c); } catch (Throwable t) { return false; }
++    }
++
++    private Bitmap bitmapFor(String key) {
++        if (key == null) return null;
++        Bitmap b = bitmaps.get(key);
++        if (b != null) return b;
++        if (missing.contains(key) || pending.contains(key)) return null;
++        pending.add(key);
++        if (Gdx.app == null) { pending.remove(key); return null; }
++        // look the file up on Forge's render thread (Forge's image-key caches aren't thread-safe), decode it off-thread
++        Gdx.app.postRunnable(() -> {
++            File found = null;
++            try {
++                String nk = ImageCache.normalizeImageKey(key);
++                ImageKeys.missingCards.remove(nk); // Forge remembers "not found"; the art may have been downloaded since
++                found = ImageKeys.getImageFile(nk);
++            } catch (Throwable ignored) {}
++            final File f = found;
++            decoder.execute(() -> {
++                Bitmap decoded = null;
++                try {
++                    if (f != null && f.exists()) {
++                        BitmapFactory.Options o = new BitmapFactory.Options();
++                        o.inJustDecodeBounds = true;
++                        BitmapFactory.decodeFile(f.getAbsolutePath(), o);
++                        int sample = 1;
++                        while (o.outWidth / (sample * 2) >= 640) sample *= 2;
++                        o = new BitmapFactory.Options();
++                        o.inSampleSize = sample;
++                        o.inPreferredConfig = Bitmap.Config.RGB_565;
++                        decoded = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
++                    }
++                } catch (Throwable ignored) {}
++                final Bitmap result = decoded;
++                handler.post(() -> {
++                    pending.remove(key);
++                    if (result != null) bitmaps.put(key, result); else { missing.add(key); requestDownload(key); }
++                    view.invalidate();
++                });
++            });
++        });
++        return null;
++    }
++
++    private final Set<String> requested = new HashSet<>();
++
++    /** Ask Forge to download art it hasn't fetched yet (it normally only does that for cards drawn on the main screen). */
++    private void requestDownload(String key) {
++        if (Gdx.app == null || !requested.add(key)) return;
++        Gdx.app.postRunnable(() -> {
++            try {
++                if (!ImageCache.getInstance().imageKeyFileExists(key)) {
++                    forge.gui.GuiBase.getInterface().getImageFetcher().fetchImage(key, () -> handler.post(() -> {
++                        missing.remove(key);
++                        view.invalidate();
++                    }));
++                }
++            } catch (Throwable ignored) {}
++        });
++    }
++
++    // ================================================================ actions (always run on Forge's own threads)
++
++    private static void selectCard(CardView c) {
++        ThreadUtil.invokeInGameThread(() -> {
++            try {
++                if (MatchController.instance.getGameController().selectCard(c, null, null)) {
++                    if (Gdx.graphics != null) Gdx.graphics.requestRendering();
++                }
++            } catch (Throwable ignored) {}
++        });
++    }
++
++    private static void pressButton(boolean ok) {
++        if (Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> {
++            try {
++                VPrompt p = prompt();
++                if (p == null) return;
++                FButton b = ok ? p.getBtnOk() : p.getBtnCancel();
++                if (b != null && b.isEnabled()) b.trigger();
++                Gdx.graphics.requestRendering();
++            } catch (Throwable ignored) {}
++        });
++    }
++
++    private static void undo() {
++        if (Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> {
++            try {
++                MatchController.instance.getGameController().undoLastAction();
++                Gdx.graphics.requestRendering();
++            } catch (Throwable ignored) {}
++        });
++    }
++
++    /** Opens a game-launch screen, then presses its Start button once it's ready (retries for a few seconds). */
++    private void openAndStart(Runnable open, Class<? extends LaunchScreen> type) {
++        if (Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> { try { open.run(); } catch (Throwable ignored) {} });
++        AtomicBoolean done = new AtomicBoolean(false);
++        for (int i = 0; i < 12; i++) {
++            handler.postDelayed(() -> {
++                if (done.get() || Gdx.app == null) return;
++                Gdx.app.postRunnable(() -> {
++                    try {
++                        FScreen cur = Forge.getCurrentScreen();
++                        if (!done.get() && type.isInstance(cur) && ((LaunchScreen) cur).dualStart()) done.set(true);
++                    } catch (Throwable ignored) {}
++                });
++            }, 1200 + i * 500L);
++        }
++    }
++
++    private void onGdx(Runnable r) {
++        if (Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> { try { r.run(); } catch (Throwable ignored) {} });
++    }
++
++    /** Snapshot of the deck open in the Deck Editor, computed on Forge's thread. */
++    private static final class DeckStats {
++        String name = "", format = "", problem;
++        boolean commander;
++        int total, target;
++        final int[] curve = new int[8];          // mana value 0..6, 7+ (non-land cards)
++        int lands, creatures, instants, sorceries, artifacts, enchantments, planeswalkers, battles;
++        final int[] colors = new int[6];         // W U B R G colourless (non-land cards)
++        float avgMv;
++        final List<String> commanders = new ArrayList<>();
++        CardView selected;
++        String selectedName = "";
++        int selectedInDeck;
++    }
++
++    private volatile DeckStats deckStats;
++    private long deckStatsRequested = 0;
++
++    private static DeckStats computeDeckStats(FDeckEditor ed) {
++        DeckStats st = new DeckStats();
++        Deck deck = ed.getDeck();
++        if (deck == null) return st;
++        st.name = deck.getName() == null ? "" : deck.getName();
++        GameType gt = null;
++        try { gt = ed.dualGameType(); } catch (Throwable ignored) {}
++        st.format = gt == null ? "" : gt.toString();
++        st.commander = ed.isCommanderEditor();
++        int mvSum = 0, mvCount = 0;
++        List<Map.Entry<PaperCard, Integer>> entries = new ArrayList<>();
++        for (Map.Entry<PaperCard, Integer> e : deck.getMain()) entries.add(e);
++        if (deck.has(DeckSection.Commander)) {
++            for (Map.Entry<PaperCard, Integer> e : deck.get(DeckSection.Commander)) {
++                st.commanders.add(e.getKey().getName());
++                entries.add(e);
++            }
++        }
++        for (Map.Entry<PaperCard, Integer> e : entries) {
++            int n = e.getValue();
++            st.total += n;
++            CardRules r = e.getKey().getRules();
++            if (r == null) continue;
++            CardType t = r.getType();
++            if (t.isLand()) { st.lands += n; continue; }
++            if (t.isCreature()) st.creatures += n;
++            if (t.isInstant()) st.instants += n;
++            if (t.isSorcery()) st.sorceries += n;
++            if (t.isArtifact()) st.artifacts += n;
++            if (t.isEnchantment()) st.enchantments += n;
++            if (t.isPlaneswalker()) st.planeswalkers += n;
++            if (t.isBattle()) st.battles += n;
++            int mv = r.getManaCost() == null ? 0 : r.getManaCost().getCMC();
++            st.curve[Math.min(7, mv)] += n;
++            mvSum += mv * n; mvCount += n;
++            ColorSet c = r.getColor();
++            if (c == null || c.isColorless()) st.colors[5] += n;
++            else {
++                if (c.hasWhite()) st.colors[0] += n;
++                if (c.hasBlue()) st.colors[1] += n;
++                if (c.hasBlack()) st.colors[2] += n;
++                if (c.hasRed()) st.colors[3] += n;
++                if (c.hasGreen()) st.colors[4] += n;
++            }
++        }
++        st.avgMv = mvCount == 0 ? 0 : (float) mvSum / mvCount;
++        st.target = st.commander ? 100 : (ed.isLimitedEditor() ? 40 : 60);
++        try {
++            if (gt != null && gt.getDeckFormat() != null) st.problem = gt.getDeckFormat().getDeckConformanceProblem(deck);
++        } catch (Throwable ignored) {}
++        try {
++            PaperCard sel = ed.dualSelectedCard();
++            if (sel != null) {
++                st.selected = CardView.getCardForUi(sel);
++                st.selectedName = sel.getName();
++                for (Map.Entry<PaperCard, Integer> e : entries) if (e.getKey().getName().equals(sel.getName())) st.selectedInDeck += e.getValue();
++            }
++        } catch (Throwable ignored) {}
++        return st;
++    }
++
++    // ================================================================ the view
++
++    private static final class PlayerInfo {
++        String name = "?"; int life; int hand; int cmdTaken; String counters = ""; boolean lost; boolean active; boolean isMe;
++    }
++
++    private class DualView extends View {
++        private final int cBg = Color.rgb(14, 14, 18);
++        private final int cPanel = Color.rgb(28, 29, 36);
++        private final int cPanelHi = Color.rgb(44, 46, 58);
++        private final int cText = Color.rgb(235, 235, 240);
++        private final int cDim = Color.rgb(150, 152, 165);
++        private final int cAccent = Color.rgb(255, 196, 64);
++        private final int cOk = Color.rgb(64, 132, 196);
++
++        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
++        private final Paint dimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++        private final GestureDetector gestures;
++
++        // snapshot of game state
++        private boolean inGame;
++        private List<CardView> hand = new ArrayList<>(), command = new ArrayList<>(), grave = new ArrayList<>(), exile = new ArrayList<>();
++        private List<StackItemView> stack = new ArrayList<>();
++        private List<String> log = new ArrayList<>();
++        private List<PlayerInfo> players = new ArrayList<>();
++        private String promptMsg = "", okText = "", cancelText = "";
++        private boolean okEnabled, cancelEnabled, undoAvail, isSelecting;
++        private final Set<Integer> selectableIds = new HashSet<>();
++        private PlayerView meView;
++        private String signature = "";
++
++        // ui state
++        private Tab tab = Tab.HAND;
++        private final float[] scroll = new float[Tab.values().length];
++        private float contentHeight;
++        private CardView inspected;
++        private long lastZoomSeen = 0;
++        private Object pressedTarget;
++
++        // controller / pop-up state
++        int dialogCursor = 0;
++        float dialogScroll = 0;
++        private float dialogContentH = 0;
++        private int cardCursor = 0;
++        private boolean cursorVisible = false;
++        private int gridCols = 1;
++        private static final int DLG_ITEM = 100, DLG_BTN = 200, OPT_SKIP_AI = 6, OPT_SORT = 7;
++
++        // hit targets, rebuilt on every draw
++        private final List<RectF> hitRects = new ArrayList<>();
++        private final List<Object> hitTargets = new ArrayList<>();
++        private static final int BTN_OK = 1, BTN_CANCEL = 2, BTN_UNDO = 3, OPT_HIDE_HAND = 4, OPT_MIRROR = 5;
++        private static final int HOME_PLAY_AGAIN = 10, HOME_NEW_GAME = 11, HOME_DECKS = 12, HOME_ADVENTURE = 13, HOME_SPOTLIGHT = 14, HOME_IMPORT = 15;
++        private static final int IMP_MOXFIELD = 20, IMP_ARCHIDEKT = 21, IMP_FILES = 22, IMP_BACK = 23, IMP_CLOSE = 24,
++                IMP_AS_COMMANDER = 25, IMP_AS_CONSTRUCTED = 26, IMP_DISMISS = 27, IMP_CANCEL_PICK = 28;
++
++        // home panel state
++        private boolean inEditor;
++        private String location = "";
++        private boolean adventureMode;
++        private List<String[]> results = new ArrayList<>();
++        private String spotlightKey;      // image file path of the spotlight card
++        private String spotlightName = "";
++        private long spotlightAt = 0;
++        private String lastRecorded = "";
++        private long toastUntil = 0;
++        private String toast = "";
++
++        DualView(Context ctx) {
++            super(ctx);
++            stroke.setStyle(Paint.Style.STROKE);
++            dimPaint.setColor(Color.argb(150, 0, 0, 0));
++            gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
++                @Override public boolean onDown(MotionEvent e) {
++                    pressedTarget = (inspected == null || inPromptBar(e.getY())) ? hit(e.getX(), e.getY()) : null;
++                    invalidate();
++                    return true;
++                }
++                @Override public boolean onSingleTapUp(MotionEvent e) {
++                    pressedTarget = null;
++                    if (dialog != null) { onTap(hit(e.getX(), e.getY())); invalidate(); return true; }
++                    if (inspected != null && !inPromptBar(e.getY())) {
++                        inspected = null; // any tap outside the prompt bar closes the inspector
++                        invalidate();
++                        return true;
++                    }
++                    onTap(hit(e.getX(), e.getY()));
++                    invalidate();
++                    return true;
++                }
++                @Override public void onLongPress(MotionEvent e) {
++                    pressedTarget = null;
++                    if (inspected != null) return;
++                    Object t = hit(e.getX(), e.getY());
++                    if (t instanceof CardView) inspected = (CardView) t;
++                    else if (t instanceof StackItemView) inspected = ((StackItemView) t).getSourceCard();
++                    invalidate();
++                }
++                @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
++                    pressedTarget = null;
++                    if (dialog != null) {
++                        dialogScroll = Math.max(0, Math.min(Math.max(0, dialogContentH), dialogScroll + dy));
++                        invalidate();
++                        return true;
++                    }
++                    if (inspected != null) return true;
++                    int i = tab.ordinal();
++                    float max = Math.max(0, contentHeight - contentRect().height());
++                    scroll[i] = Math.max(0, Math.min(max, scroll[i] + dy));
++                    invalidate();
++                    return true;
++                }
++            });
++        }
++
++        @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
++            super.onSizeChanged(w, h, ow, oh);
++            post(HandPresentation.this::layoutWeb);
++        }
++
++        @Override public boolean onTouchEvent(MotionEvent e) {
++            boolean r = gestures.onTouchEvent(e);
++            if ((e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) && pressedTarget != null) {
++                pressedTarget = null;
++                invalidate();
++            }
++            return r;
++        }
++
++        private void onTap(Object t) {
++            if (t == null) return;
++            if (t instanceof Tab) {
++                tab = (Tab) t;
++                refresh();
++            } else if (t instanceof CardView) {
++                selectCard((CardView) t);
++            } else if (t instanceof StackItemView) {
++                inspected = ((StackItemView) t).getSourceCard();
++            } else if (t instanceof File) {
++                openFile((File) t);
++            } else if (t instanceof PaperCard) {
++                chooseCommander((PaperCard) t);
++            } else if (t instanceof Integer) {
++                int id = (Integer) t;
++                if (id >= DLG_BTN && dialog != null) { pressDialogButton(dialog, id - DLG_BTN); return; }
++                if (id >= DLG_ITEM && dialog != null) { dialogCursor = id - DLG_ITEM; toggleDialogItem(dialog, id - DLG_ITEM); return; }
++                switch (id) {
++                    case OPT_SKIP_AI: prefs.edit().putBoolean(PREF_SKIP_AI_WARNING, !prefs.getBoolean(PREF_SKIP_AI_WARNING, false)).apply(); break;
++                    case OPT_SORT: prefs.edit().putBoolean(PREF_SORT_HAND, !prefs.getBoolean(PREF_SORT_HAND, true)).apply(); refresh(); break;
++                    case BTN_OK: pressButton(true); break;
++                    case BTN_CANCEL: pressButton(false); break;
++                    case BTN_UNDO: undo(); break;
++                    case HOME_PLAY_AGAIN:
++                        showToast("Starting your last game setup\u2026");
++                        openAndStart(() -> NewGameMenu.NewGameScreen.Constructed.open(), ConstructedScreen.class);
++                        break;
++                    case HOME_NEW_GAME:
++                        onGdx(() -> NewGameMenu.NewGameScreen.Constructed.open());
++                        break;
++                    case HOME_DECKS:
++                        onGdx(() -> HomeScreen.instance.openDeckManager());
++                        break;
++                    case HOME_ADVENTURE:
++                        showToast("Opening Adventure\u2026");
++                        openAndStart(() -> NewGameMenu.NewGameScreen.Adventure.open(), AdventureScreen.class);
++                        break;
++                    case HOME_SPOTLIGHT:
++                        spotlightAt = 0;
++                        break;
++                    case HOME_IMPORT: openImport(prefs.getString("import_last_site", MOXFIELD)); break;
++                    case IMP_MOXFIELD: prefs.edit().putString("import_last_site", MOXFIELD).apply(); imp.showFiles = false; openImport(MOXFIELD); break;
++                    case IMP_ARCHIDEKT: prefs.edit().putString("import_last_site", ARCHIDEKT).apply(); imp.showFiles = false; openImport(ARCHIDEKT); break;
++                    case IMP_FILES: if (imp.showFiles) { imp.showFiles = false; showWebForState(); } else listDownloads(); break;
++                    case IMP_BACK: if (web != null && web.canGoBack()) web.goBack(); break;
++                    case IMP_CLOSE: closeImport(); break;
++                    case IMP_AS_COMMANDER: importFound(true); break;
++                    case IMP_AS_CONSTRUCTED: importFound(false); break;
++                    case IMP_DISMISS: imp.foundText = null; imp.status = ""; break;
++                    case IMP_CANCEL_PICK: imp.pendingDeck = null; showWebForState(); break;
++                    case OPT_HIDE_HAND: {
++                        boolean v = !prefs.getBoolean(PREF_HIDE_TOP_HAND, false);
++                        prefs.edit().putBoolean(PREF_HIDE_TOP_HAND, v).apply();
++                        DualScreenFlags.hideTopHand = v;
++                        break;
++                    }
++                    case OPT_MIRROR: {
++                        boolean v = !prefs.getBoolean(PREF_MIRROR_ZOOM, true);
++                        prefs.edit().putBoolean(PREF_MIRROR_ZOOM, v).apply();
++                        break;
++                    }
++                    default: break;
++                }
++            }
++        }
++
++        // ------------------------------------------------------------ polling
++
++        void refresh() {
++            GameView gv = liveGame();
++            PlayerView p = gv == null ? null : me();
++            StringBuilder sig = new StringBuilder();
++            inGame = p != null;
++            sig.append(inGame).append('|').append(tab).append('|');
++            if (inGame) {
++                meView = p;
++                hand = copy(p.getHand());
++                if (prefs.getBoolean(PREF_SORT_HAND, true)) {
++                    hand.sort((a, b) -> {
++                        try {
++                            CardView.CardStateView sa = a.getCurrentState(), sb = b.getCurrentState();
++                            int la = sa.isLand() ? 0 : 1, lb = sb.isLand() ? 0 : 1;
++                            if (la != lb) return la - lb;
++                            int ma = sa.getManaCost() == null ? 0 : sa.getManaCost().getCMC();
++                            int mb = sb.getManaCost() == null ? 0 : sb.getManaCost().getCMC();
++                            if (ma != mb) return ma - mb;
++                            return String.valueOf(sa.getName()).compareTo(String.valueOf(sb.getName()));
++                        } catch (Throwable t) { return 0; }
++                    });
++                }
++                command = copy(p.getCommand());
++                grave = copy(p.getGraveyard());
++                exile = copy(p.getExile());
++                stack = copy(gv.getStack());
++                for (List<CardView> l : Arrays.asList(hand, command, grave, exile)) {
++                    for (CardView c : l) sig.append(c.getId()).append(':').append(imageKey(c)).append(',');
++                    sig.append('/');
++                }
++                for (StackItemView s : stack) sig.append(s.getId()).append(',');
++
++                List<PlayerInfo> ps = new ArrayList<>();
++                PlayerView turn = null;
++                try { turn = gv.getPlayerTurn(); } catch (Throwable ignored) {}
++                List<PlayerView> all = copy(gv.getPlayers());
++                for (PlayerView pv : all) {
++                    PlayerInfo pi = new PlayerInfo();
++                    try {
++                        pi.name = pv.getName();
++                        pi.life = pv.getLife();
++                        pi.hand = pv.getHand() == null ? 0 : pv.getHand().size();
++                        pi.lost = pv.getHasLost();
++                        pi.active = pv.equals(turn);
++                        pi.isMe = pv.equals(p);
++                        int worst = 0;
++                        for (PlayerView other : all) {
++                            if (other.equals(pv) || other.getCommanders() == null) continue;
++                            for (CardView cmd : other.getCommanders()) worst = Math.max(worst, pv.getCommanderDamage(cmd));
++                        }
++                        pi.cmdTaken = worst;
++                        StringBuilder cs = new StringBuilder();
++                        Multiset<CounterType> counters = pv.getCounters();
++                        if (counters != null) {
++                            for (Multiset.Entry<CounterType> en : counters.entrySet()) {
++                                if (en.getCount() > 0) {
++                                    if (cs.length() > 0) cs.append("  ");
++                                    cs.append(en.getElement().getName().toLowerCase()).append(' ').append(en.getCount());
++                                }
++                            }
++                        }
++                        pi.counters = cs.toString();
++                    } catch (Throwable ignored) {}
++                    ps.add(pi);
++                    sig.append(pi.name).append(pi.life).append(':').append(pi.hand).append(':').append(pi.cmdTaken)
++                            .append(pi.counters).append(pi.lost).append(pi.active).append(';');
++                }
++                players = ps;
++
++                if (tab == Tab.LOG) {
++                    List<String> lines = new ArrayList<>();
++                    try {
++                        List<GameLogEntry> entries = gv.getGameLog().getLogEntriesForVerbosity(GameLogVerbosity.MEDIUM);
++                        for (int i = 0; i < entries.size() && i < 60; i++) lines.add(entries.get(i).message());
++                    } catch (Throwable ignored) {}
++                    log = lines;
++                    sig.append("log").append(lines.size()).append(lines.isEmpty() ? "" : lines.get(0));
++                }
++
++                isSelecting = selecting();
++                selectableIds.clear();
++                if (isSelecting) {
++                    for (List<CardView> l : Arrays.asList(hand, command, grave, exile)) {
++                        for (CardView c : l) if (selectable(c)) selectableIds.add(c.getId());
++                    }
++                }
++                sig.append(isSelecting).append(selectableIds);
++            }
++
++            boolean editorNow = false;
++            if (!inGame) {
++                FScreen cur = null;
++                try { cur = Forge.getCurrentScreen(); } catch (Throwable ignored) {}
++                if (cur instanceof FDeckEditor) {
++                    editorNow = true;
++                    final FDeckEditor ed = (FDeckEditor) cur;
++                    long nowMs = System.currentTimeMillis();
++                    if (nowMs - deckStatsRequested > 400 && Gdx.app != null) {
++                        deckStatsRequested = nowMs;
++                        Gdx.app.postRunnable(() -> {
++                            try { deckStats = computeDeckStats(ed); } catch (Throwable ignored) {}
++                        });
++                    }
++                    DeckStats st = deckStats;
++                    if (st != null) {
++                        sig.append("deck").append(st.name).append(st.total).append(st.problem).append(st.selectedName)
++                                .append(st.selectedInDeck).append(Arrays.toString(st.curve)).append(st.lands).append(st.commanders);
++                    }
++                } else {
++                    refreshHome(sig);
++                }
++            }
++            inEditor = editorNow;
++            sig.append(inEditor);
++            if (inGame && imp.active) closeImport();
++
++            VPrompt vp = inGame ? prompt() : null;
++            if (vp != null) {
++                try {
++                    promptMsg = vp.getMessage() == null ? "" : vp.getMessage();
++                    okText = vp.getBtnOk().getText();
++                    cancelText = vp.getBtnCancel().getText();
++                    okEnabled = vp.getBtnOk().isEnabled();
++                    cancelEnabled = vp.getBtnCancel().isEnabled();
++                    undoAvail = vp.isUndoRequested();
++                } catch (Throwable ignored) {}
++            } else {
++                promptMsg = okText = cancelText = "";
++                okEnabled = cancelEnabled = undoAvail = false;
++            }
++            sig.append(promptMsg).append(okText).append(okEnabled).append(cancelText).append(cancelEnabled).append(undoAvail);
++
++            long z = DualScreenFlags.lastZoomedAt;
++            if (z > lastZoomSeen) {
++                lastZoomSeen = z;
++                if (inGame && prefs.getBoolean(PREF_MIRROR_ZOOM, true) && DualScreenFlags.lastZoomed != null) {
++                    inspected = DualScreenFlags.lastZoomed;
++                    sig.append("zoom").append(z);
++                }
++            }
++            if (!inGame) inspected = null;
++            sig.append(inspected == null ? "" : inspected.getId());
++            sig.append(cursorVisible).append(cardCursor).append(dialogCursor);
++
++            long t = System.currentTimeMillis();
++            if (!missing.isEmpty() && t - lastMissingRetry > 3000) {
++                lastMissingRetry = t;
++                missing.clear();
++                sig.append("retry").append(t);
++            }
++
++            String s = sig.toString();
++            if (!s.equals(signature)) {
++                signature = s;
++                invalidate();
++            }
++        }
++
++        // ------------------------------------------------------------ layout helpers
++
++        private float stripH() { return getHeight() * 0.10f; }
++        private float tabH() { return getHeight() * 0.075f; }
++        private float promptH() { return getHeight() * 0.15f; }
++        private boolean inPromptBar(float y) { return y >= getHeight() - promptH(); }
++        private RectF contentRect() { return new RectF(0, stripH() + tabH(), getWidth(), getHeight() - promptH()); }
++
++        private void addHit(RectF r, Object target) {
++            hitRects.add(r);
++            hitTargets.add(target);
++        }
++
++        private Object hit(float x, float y) {
++            for (int i = hitRects.size() - 1; i >= 0; i--) {
++                if (hitRects.get(i).contains(x, y)) return hitTargets.get(i);
++            }
++            return null;
++        }
++
++        private void drawText(Canvas c, String s, float x, float y, float size, int color, boolean bold, Paint.Align align) {
++            text.setTextSize(size);
++            text.setColor(color);
++            text.setFakeBoldText(bold);
++            text.setTextAlign(align);
++            c.drawText(s, x, y, text);
++            text.setTextAlign(Paint.Align.LEFT);
++            text.setFakeBoldText(false);
++        }
++
++        private StaticLayout layout(String s, float size, int color, boolean bold, int width, int maxLines) {
++            if (s == null) s = "";
++            TextPaint tp = new TextPaint(text);
++            tp.setTextSize(size);
++            tp.setColor(color);
++            tp.setFakeBoldText(bold);
++            tp.setTextAlign(Paint.Align.LEFT);
++            StaticLayout.Builder b = StaticLayout.Builder.obtain(s, 0, s.length(), tp, Math.max(1, width))
++                    .setAlignment(Layout.Alignment.ALIGN_NORMAL);
++            if (maxLines > 0) b.setMaxLines(maxLines).setEllipsize(TextUtils.TruncateAt.END);
++            return b.build();
++        }
++
++        private void drawLayout(Canvas canvas, StaticLayout l, float x, float y) {
++            canvas.save();
++            canvas.translate(x, y);
++            l.draw(canvas);
++            canvas.restore();
++        }
++
++        // ------------------------------------------------------------ drawing
++
++        @Override protected void onDraw(Canvas canvas) {
++            int w = getWidth(), h = getHeight();
++            hitRects.clear();
++            hitTargets.clear();
++            fill.setColor(cBg);
++            canvas.drawRect(0, 0, w, h, fill);
++
++            DialogSnap dlg = dialog;
++            if (dlg != null) {
++                drawDialog(canvas, dlg);
++                return;
++            }
++
++            if (!inGame && imp.active) {
++                drawImport(canvas);
++                return;
++            }
++            if (!inGame) {
++                if (inEditor && deckStats != null) drawDeckDashboard(canvas, deckStats);
++                else drawHome(canvas);
++                return;
++            }
++
++            drawStrip(canvas);
++            drawTabs(canvas);
++
++            RectF content = contentRect();
++            canvas.save();
++            canvas.clipRect(content);
++            switch (tab) {
++                case HAND: drawCardGrid(canvas, content, hand, "No cards in hand"); break;
++                case COMMAND: drawCardGrid(canvas, content, command, "Command zone is empty"); break;
++                case GRAVE: drawCardGrid(canvas, content, grave, "Graveyard is empty"); break;
++                case EXILE: drawCardGrid(canvas, content, exile, "Nothing in exile"); break;
++                case STACK: drawStack(canvas, content); break;
++                case LOG: drawLog(canvas, content); break;
++                case OPTIONS: drawOptions(canvas, content); break;
++                default: break;
++            }
++            canvas.restore();
++
++            if (inspected != null) {
++                // the inspector covers everything except the prompt bar, so OK / Cancel stay usable
++                hitRects.clear();
++                hitTargets.clear();
++                drawInspector(canvas, new RectF(0, 0, w, h - promptH()));
++            }
++            drawPrompt(canvas);
++        }
++
++        private void showToast(String t) {
++            toast = t;
++            toastUntil = System.currentTimeMillis() + 3500;
++            invalidate();
++            handler.postDelayed(this::invalidate, 3600);
++        }
++
++        private String describe(FScreen scr) {
++            if (scr == null) return "";
++            String n = scr.getClass().getSimpleName();
++            if (scr instanceof HomeScreen) return "Main menu";
++            if (scr instanceof ConstructedScreen) return "New Game";
++            if (scr instanceof forge.deck.FDeckEditor) return "Deck Editor";
++            if (scr instanceof forge.deck.FDeckChooser) return "Deck Manager";
++            if (n.isEmpty() && scr.getClass().getSuperclass() != null) n = scr.getClass().getSuperclass().getSimpleName();
++            if (n.contains("Settings")) return "Settings";
++            if (n.contains("Achievement")) return "Achievements";
++            if (n.contains("Draft")) return "Booster Draft";
++            if (n.contains("Sealed")) return "Sealed Deck";
++            if (n.contains("Quest")) return "Quest Mode";
++            if (n.contains("Gauntlet")) return "Gauntlet";
++            if (n.contains("Puzzle")) return "Puzzle Mode";
++            if (n.contains("Conquest")) return "Planar Conquest";
++            if (n.contains("Match")) return "Match";
++            return n.replaceAll("([a-z])([A-Z])", "$1 $2").replace(" Screen", "");
++        }
++
++        private void refreshHome(StringBuilder sig) {
++            try { adventureMode = Forge.isMobileAdventureMode; } catch (Throwable ignored) {}
++            try { location = adventureMode ? "Adventure" : describe(Forge.getCurrentScreen()); } catch (Throwable ignored) {}
++            sig.append(location).append(adventureMode);
++
++            // record the result of a game that just ended
++            try {
++                GameView any = MatchController.instance.getGameView();
++                if (any != null && any.isGameOver()) {
++                    PlayerView mine = me();
++                    String key = any.getId() + "|" + any.getWinningPlayerName() + "|" + any.getTurn();
++                    if (mine != null && !key.equals(lastRecorded) && !key.equals(prefs.getString("last_recorded", ""))) {
++                        lastRecorded = key;
++                        StringBuilder opp = new StringBuilder();
++                        for (PlayerView pv : copy(any.getPlayers())) {
++                            if (pv.equals(mine)) continue;
++                            if (opp.length() > 0) opp.append(", ");
++                            opp.append(pv.getName());
++                        }
++                        String winner = any.getWinningPlayerName();
++                        String res = winner == null ? "Draw" : (winner.equals(mine.getName()) ? "Won" : "Lost");
++                        String line = res + "\t" + opp + "\t" + System.currentTimeMillis() + "\t" + any.getTurn();
++                        String old = prefs.getString("results", "");
++                        String all = old.isEmpty() ? line : line + "\n" + old;
++                        String[] parts = all.split("\n");
++                        StringBuilder keep = new StringBuilder();
++                        for (int i = 0; i < parts.length && i < 6; i++) { if (i > 0) keep.append('\n'); keep.append(parts[i]); }
++                        prefs.edit().putString("results", keep.toString()).putString("last_recorded", key).apply();
++                    }
++                }
++            } catch (Throwable ignored) {}
++            List<String[]> rs = new ArrayList<>();
++            for (String line : prefs.getString("results", "").split("\n")) {
++                String[] f = line.split("\t");
++                if (f.length >= 3) rs.add(f);
++            }
++            results = rs;
++            sig.append(prefs.getString("results", "").hashCode());
++
++            // card spotlight: a random card from the art Forge has already downloaded
++            long now = System.currentTimeMillis();
++            if (now - spotlightAt > 45000) {
++                spotlightAt = now;
++                try {
++                    File dir = new File(forge.localinstance.properties.ForgeConstants.CACHE_CARD_PICS_DIR);
++                    File[] sets = dir.listFiles(File::isDirectory);
++                    if (sets != null && sets.length > 0) {
++                        Random rnd = new Random();
++                        for (int tries = 0; tries < 6; tries++) {
++                            File[] cards = sets[rnd.nextInt(sets.length)].listFiles((d, n) -> n.endsWith(".jpg") || n.endsWith(".png"));
++                            if (cards == null || cards.length == 0) continue;
++                            File pick = cards[rnd.nextInt(cards.length)];
++                            spotlightKey = pick.getAbsolutePath();
++                            spotlightName = pick.getName().replaceAll("\\.(fullborder\\.)?(jpg|png)$", "").replaceAll("\\d+$", "");
++                            break;
++                        }
++                    }
++                } catch (Throwable ignored) {}
++            }
++            sig.append(spotlightKey);
++            sig.append(System.currentTimeMillis() < toastUntil ? toast : "");
++        }
++
++        private Bitmap fileBitmap(String path) {
++            if (path == null) return null;
++            Bitmap b = bitmaps.get(path);
++            if (b != null) return b;
++            if (pending.contains(path) || missing.contains(path)) return null;
++            pending.add(path);
++            decoder.execute(() -> {
++                Bitmap decoded = null;
++                try {
++                    BitmapFactory.Options o = new BitmapFactory.Options();
++                    o.inPreferredConfig = Bitmap.Config.RGB_565;
++                    decoded = BitmapFactory.decodeFile(path, o);
++                } catch (Throwable ignored) {}
++                final Bitmap result = decoded;
++                handler.post(() -> {
++                    pending.remove(path);
++                    if (result != null) bitmaps.put(path, result); else missing.add(path);
++                    invalidate();
++                });
++            });
++            return null;
++        }
++
++        private void drawHomeButton(Canvas canvas, RectF r, String title, String sub, int id, int color) {
++            boolean pressed = Integer.valueOf(id).equals(pressedTarget);
++            fill.setColor(pressed ? cPanelHi : color);
++            float rad = r.height() * 0.12f;
++            canvas.drawRoundRect(r, rad, rad, fill);
++            float pad = r.height() * 0.14f;
++            drawLayout(canvas, layout(title, r.height() * 0.2f, Color.WHITE, true, (int) (r.width() - pad * 2), 1), r.left + pad, r.top + pad);
++            drawLayout(canvas, layout(sub, r.height() * 0.13f, Color.argb(210, 255, 255, 255), false, (int) (r.width() - pad * 2), 3),
++                    r.left + pad, r.top + pad + r.height() * 0.32f);
++            addHit(r, id);
++        }
++
++        private String ago(long t) {
++            long m = (System.currentTimeMillis() - t) / 60000;
++            if (m < 1) return "just now";
++            if (m < 60) return m + " min ago";
++            long hrs = m / 60;
++            if (hrs < 24) return hrs + " h ago";
++            return (hrs / 24) + " d ago";
++        }
++
++        private void drawHome(Canvas canvas) {
++            int w = getWidth(), h = getHeight();
++            float pad = h * 0.03f;
++            drawText(canvas, "Forge Dual", pad, pad + h * 0.045f, h * 0.05f, cText, true, Paint.Align.LEFT);
++            if (!location.isEmpty())
++                drawText(canvas, location, w - pad, pad + h * 0.04f, h * 0.032f, cAccent, true, Paint.Align.RIGHT);
++
++            float top = pad * 2 + h * 0.06f;
++            float spotW = w * 0.34f;
++            float leftW = w - spotW - pad * 3;
++
++            // quick actions, 2 x 2
++            float bh = h * 0.155f, gap = pad * 0.6f;
++            float bw = (leftW - gap) / 2f;
++            if (adventureMode) {
++                RectF r = new RectF(pad, top, pad + leftW, top + bh);
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(r, bh * 0.12f, bh * 0.12f, fill);
++                drawLayout(canvas, layout("You're in Adventure mode. Your hand and Forge's buttons show here when a duel starts.",
++                        h * 0.03f, cText, false, (int) (leftW - pad * 2), 3), r.left + pad, r.top + pad);
++            } else {
++                drawHomeButton(canvas, new RectF(pad, top, pad + bw, top + bh), "Play again",
++                        "Start a game straight away with your last New Game setup and decks.", HOME_PLAY_AGAIN, Color.rgb(46, 102, 160));
++                drawHomeButton(canvas, new RectF(pad + bw + gap, top, pad + leftW, top + bh), "New Game",
++                        "Open the lobby to change format, decks or opponents.", HOME_NEW_GAME, Color.rgb(54, 58, 74));
++                drawHomeButton(canvas, new RectF(pad, top + bh + gap, pad + bw, top + bh * 2 + gap), "Deck Manager",
++                        "Browse, build and edit your decks.", HOME_DECKS, Color.rgb(54, 58, 74));
++                drawHomeButton(canvas, new RectF(pad + bw + gap, top + bh + gap, pad + leftW, top + bh * 2 + gap), "Adventure",
++                        "Continue your Adventure mode run.", HOME_ADVENTURE, Color.rgb(84, 70, 40));
++                drawHomeButton(canvas, new RectF(pad, top + (bh + gap) * 2, pad + leftW, top + bh * 3 + gap * 2), "Import a deck",
++                        "Browse Moxfield or Archidekt right here, then copy or download a decklist to add it to Forge.", HOME_IMPORT, Color.rgb(60, 110, 80));
++            }
++
++            // recent games
++            float ry = top + (adventureMode ? bh : bh * 3 + gap * 2) + pad * 1.4f;
++            drawText(canvas, "Recent games", pad, ry, h * 0.03f, cDim, true, Paint.Align.LEFT);
++            ry += pad * 0.8f;
++            if (results.isEmpty()) {
++                drawText(canvas, "Games you finish in Forge Dual will be listed here.", pad, ry + h * 0.04f, h * 0.026f, cDim, false, Paint.Align.LEFT);
++            }
++            float rowH = h * 0.065f;
++            for (int i = 0; i < results.size() && ry + rowH < h - pad; i++) {
++                String[] f = results.get(i);
++                RectF r = new RectF(pad, ry, pad + leftW, ry + rowH - gap * 0.5f);
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(r, rowH * 0.15f, rowH * 0.15f, fill);
++                int c = f[0].equals("Won") ? Color.rgb(110, 210, 130) : f[0].equals("Lost") ? Color.rgb(255, 120, 110) : cDim;
++                drawText(canvas, f[0], r.left + pad * 0.6f, r.centerY() + rowH * 0.12f, rowH * 0.38f, c, true, Paint.Align.LEFT);
++                String vs = "vs " + f[1] + (f.length > 3 && !f[3].equals("0") ? "  \u00b7  turn " + f[3] : "");
++                drawLayout(canvas, layout(vs, rowH * 0.32f, cText, false, (int) (leftW * 0.6f), 1), r.left + leftW * 0.16f, r.top + rowH * 0.2f);
++                long t = 0;
++                try { t = Long.parseLong(f[2]); } catch (Throwable ignored) {}
++                drawText(canvas, ago(t), r.right - pad * 0.6f, r.centerY() + rowH * 0.12f, rowH * 0.3f, cDim, false, Paint.Align.RIGHT);
++                ry += rowH;
++            }
++
++            // card spotlight
++            RectF sr = new RectF(w - pad - spotW, top, w - pad, h - pad);
++            float cw = sr.width(), ch = cw * CARD_RATIO;
++            if (ch > sr.height() - h * 0.06f) { ch = sr.height() - h * 0.06f; cw = ch / CARD_RATIO; }
++            RectF cr = new RectF(sr.centerX() - cw / 2, sr.top, sr.centerX() + cw / 2, sr.top + ch);
++            Bitmap b = fileBitmap(spotlightKey);
++            float rad = cw * 0.045f;
++            if (b != null) {
++                canvas.save();
++                Path clip = new Path();
++                clip.addRoundRect(cr, rad, rad, Path.Direction.CW);
++                canvas.clipPath(clip);
++                canvas.drawBitmap(b, null, cr, bmpPaint);
++                canvas.restore();
++            } else {
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(cr, rad, rad, fill);
++            }
++            drawText(canvas, "Card spotlight  \u00b7  tap for another", sr.centerX(), cr.bottom + h * 0.04f, h * 0.024f, cDim, false, Paint.Align.CENTER);
++            addHit(cr, HOME_SPOTLIGHT);
++
++            if (System.currentTimeMillis() < toastUntil) {
++                text.setTextSize(h * 0.03f);
++                float tw = text.measureText(toast) + pad * 2;
++                RectF tr = new RectF(w / 2f - tw / 2, h - pad - h * 0.08f, w / 2f + tw / 2, h - pad);
++                fill.setColor(Color.argb(235, 40, 42, 52));
++                canvas.drawRoundRect(tr, tr.height() / 2, tr.height() / 2, fill);
++                drawText(canvas, toast, tr.centerX(), tr.centerY() + h * 0.011f, h * 0.03f, cText, false, Paint.Align.CENTER);
++            }
++        }
++
++        private void drawStatRow(Canvas canvas, String label, int value, float x, float y, float w, float size) {
++            drawText(canvas, label, x, y, size, cDim, false, Paint.Align.LEFT);
++            drawText(canvas, String.valueOf(value), x + w, y, size, value > 0 ? cText : cDim, true, Paint.Align.RIGHT);
++        }
++
++        private void drawDeckDashboard(Canvas canvas, DeckStats st) {
++            int w = getWidth(), h = getHeight();
++            float pad = h * 0.03f;
++
++            // header: deck name, format, count, legality
++            String title = st.name.isEmpty() ? "Untitled deck" : st.name;
++            drawLayout(canvas, layout(title, h * 0.045f, cText, true, (int) (w * 0.6f), 1), pad, pad * 0.6f);
++            String sub = (st.format.isEmpty() ? "" : st.format + "  \u00b7  ") + st.total + " / " + st.target + " cards"
++                    + (st.commanders.isEmpty() ? "" : "  \u00b7  Commander: " + TextUtils.join(", ", st.commanders));
++            drawLayout(canvas, layout(sub, h * 0.026f, cDim, false, (int) (w * 0.64f), 1), pad, pad * 0.6f + h * 0.065f);
++            boolean legal = st.problem == null || st.problem.isEmpty();
++            String badge = legal ? "Legal" : "Not legal yet";
++            text.setTextSize(h * 0.03f);
++            float bw = text.measureText(badge) + pad * 1.6f;
++            RectF br = new RectF(w - pad - bw, pad * 0.6f, w - pad, pad * 0.6f + h * 0.06f);
++            fill.setColor(legal ? Color.rgb(46, 120, 70) : Color.rgb(150, 100, 30));
++            canvas.drawRoundRect(br, br.height() / 2, br.height() / 2, fill);
++            drawText(canvas, badge, br.centerX(), br.centerY() + h * 0.011f, h * 0.03f, Color.WHITE, true, Paint.Align.CENTER);
++            float top = pad * 0.6f + h * 0.11f;
++            if (!legal) {
++                StaticLayout pl = layout(st.problem, h * 0.024f, Color.rgb(255, 196, 120), false, (int) (w * 0.36f), 2);
++                drawLayout(canvas, pl, w - pad - w * 0.36f, br.bottom + pad * 0.3f);
++            }
++
++            // left: selected card
++            float leftW = w * 0.36f;
++            float ch = h - top - pad * 2.4f, cw = ch / CARD_RATIO;
++            if (cw > leftW) { cw = leftW; ch = cw * CARD_RATIO; }
++            RectF cr = new RectF(pad, top + pad, pad + cw, top + pad + ch);
++            CardView sel = st.selected;
++            long z = DualScreenFlags.lastZoomedAt;
++            if (DualScreenFlags.lastZoomed != null && System.currentTimeMillis() - z < 4000) sel = DualScreenFlags.lastZoomed;
++            if (sel != null) {
++                drawCard(canvas, sel, cr, false);
++                String inDeck = st.selected != null && sel == st.selected
++                        ? (st.selectedInDeck > 0 ? st.selectedInDeck + " in deck" : "not in deck") : "";
++                drawText(canvas, inDeck, cr.centerX(), cr.bottom + pad * 1.1f, h * 0.026f, st.selectedInDeck > 0 ? cAccent : cDim, false, Paint.Align.CENTER);
++
++            } else {
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(cr, cw * 0.045f, cw * 0.045f, fill);
++                drawLayout(canvas, layout("Tap a card on the top screen to see it here.", h * 0.03f, cDim, false, (int) (cw - pad * 2), 4),
++                        cr.left + pad, cr.centerY() - h * 0.05f);
++            }
++
++            // right: mana curve
++            float rx = cr.right + pad * 1.6f, rw = w - rx - pad;
++            float y = top + pad + h * 0.02f;
++            drawText(canvas, "Mana curve", rx, y, h * 0.03f, cText, true, Paint.Align.LEFT);
++            drawText(canvas, String.format(java.util.Locale.US, "avg %.2f", st.avgMv), rx + rw, y, h * 0.026f, cDim, false, Paint.Align.RIGHT);
++            float chartTop = y + pad * 0.6f, chartH = h * 0.22f;
++            int max = 1;
++            for (int v : st.curve) max = Math.max(max, v);
++            float slot = rw / 8f;
++            for (int i = 0; i < 8; i++) {
++                float bh = st.curve[i] == 0 ? 0 : Math.max(h * 0.006f, chartH * st.curve[i] / max);
++                RectF b = new RectF(rx + i * slot + slot * 0.15f, chartTop + chartH - bh, rx + (i + 1) * slot - slot * 0.15f, chartTop + chartH);
++                fill.setColor(Color.rgb(74, 140, 210));
++                canvas.drawRoundRect(b, slot * 0.08f, slot * 0.08f, fill);
++                if (st.curve[i] > 0)
++                    drawText(canvas, String.valueOf(st.curve[i]), b.centerX(), b.top - h * 0.008f, h * 0.022f, cText, true, Paint.Align.CENTER);
++                drawText(canvas, i == 7 ? "7+" : String.valueOf(i), b.centerX(), chartTop + chartH + h * 0.03f, h * 0.022f, cDim, false, Paint.Align.CENTER);
++            }
++
++            // types, two columns
++            y = chartTop + chartH + h * 0.09f;
++            drawText(canvas, "Card types", rx, y, h * 0.03f, cText, true, Paint.Align.LEFT);
++            float colW = (rw - pad) / 2f, rowH = h * 0.042f, ts = h * 0.026f;
++            String[] tl = {"Lands", "Creatures", "Instants", "Sorceries", "Artifacts", "Enchantments", "Planeswalkers", "Battles"};
++            int[] tv = {st.lands, st.creatures, st.instants, st.sorceries, st.artifacts, st.enchantments, st.planeswalkers, st.battles};
++            for (int i = 0; i < tl.length; i++) {
++                float cx = rx + (i % 2) * (colW + pad);
++                float cy = y + rowH * (1 + i / 2);
++                drawStatRow(canvas, tl[i], tv[i], cx, cy, colW, ts);
++            }
++
++            // colours
++            y = y + rowH * 5 + pad * 0.6f;
++            drawText(canvas, "Colours (non-land cards)", rx, y, h * 0.03f, cText, true, Paint.Align.LEFT);
++            int[] cc = {Color.rgb(240, 230, 190), Color.rgb(80, 150, 230), Color.rgb(120, 110, 120), Color.rgb(225, 90, 70), Color.rgb(80, 170, 100), Color.rgb(170, 170, 180)};
++            String[] cn = {"W", "U", "B", "R", "G", "C"};
++            int cmax = 1;
++            for (int v : st.colors) cmax = Math.max(cmax, v);
++            float cy0 = y + pad * 0.5f, barH = h * 0.03f;
++            float barW = (rw - pad * 2) / 6f;
++            for (int i = 0; i < 6; i++) {
++                float bx = rx + i * (barW + pad * 0.4f);
++                RectF bg = new RectF(bx, cy0, bx + barW, cy0 + barH * 2.2f);
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(bg, barH * 0.3f, barH * 0.3f, fill);
++                float fh = st.colors[i] == 0 ? 0 : bg.height() * st.colors[i] / cmax;
++                fill.setColor(cc[i]);
++                canvas.drawRoundRect(new RectF(bg.left, bg.bottom - fh, bg.right, bg.bottom), barH * 0.3f, barH * 0.3f, fill);
++                drawText(canvas, cn[i] + " " + st.colors[i], bg.centerX(), bg.bottom + h * 0.032f, h * 0.024f, st.colors[i] > 0 ? cText : cDim, true, Paint.Align.CENTER);
++            }
++        }
++
++        private void drawChip(Canvas canvas, RectF r, String label, int id, boolean on, int color) {
++            boolean pressed = Integer.valueOf(id).equals(pressedTarget);
++            fill.setColor(pressed ? Color.rgb(230, 230, 235) : (on ? color : cPanel));
++            canvas.drawRoundRect(r, r.height() * 0.25f, r.height() * 0.25f, fill);
++            text.setTextSize(r.height() * 0.4f);
++            String t = TextUtils.ellipsize(label, text, r.width() * 0.9f, TextUtils.TruncateAt.END).toString();
++            drawText(canvas, t, r.centerX(), r.centerY() + r.height() * 0.14f, r.height() * 0.4f,
++                    pressed ? Color.BLACK : Color.WHITE, true, Paint.Align.CENTER);
++            addHit(r, id);
++        }
++
++        private void drawImport(Canvas canvas) {
++            int w = getWidth(), h = getHeight();
++            float headH = h * 0.10f, footH = h * 0.17f, pad = h * 0.015f;
++            fill.setColor(cPanel);
++            canvas.drawRect(0, 0, w, headH, fill);
++            canvas.drawRect(0, h - footH, w, h, fill);
++
++            // header: sites, files, back, close
++            String url = "";
++            try { if (web != null && web.getUrl() != null) url = web.getUrl(); } catch (Throwable ignored) {}
++            float ch = headH - pad * 2, x = pad;
++            float[] widths = {w * 0.17f, w * 0.17f, w * 0.17f, w * 0.12f};
++            drawChip(canvas, new RectF(x, pad, x + widths[0], pad + ch), "Moxfield", IMP_MOXFIELD, !imp.showFiles && url.contains("moxfield"), Color.rgb(46, 102, 160));
++            x += widths[0] + pad;
++            drawChip(canvas, new RectF(x, pad, x + widths[1], pad + ch), "Archidekt", IMP_ARCHIDEKT, !imp.showFiles && url.contains("archidekt"), Color.rgb(46, 102, 160));
++            x += widths[1] + pad;
++            drawChip(canvas, new RectF(x, pad, x + widths[2], pad + ch), "Downloads", IMP_FILES, imp.showFiles, Color.rgb(46, 102, 160));
++            x += widths[2] + pad;
++            drawChip(canvas, new RectF(x, pad, x + widths[3], pad + ch), "\u2190 Back", IMP_BACK, false, cPanel);
++            drawChip(canvas, new RectF(w - pad - w * 0.13f, pad, w - pad, pad + ch), "Done", IMP_CLOSE, true, Color.rgb(96, 98, 112));
++
++            RectF body = new RectF(0, headH, w, h - footH);
++            if (imp.pendingDeck != null) {
++                drawCommanderPicker(canvas, body);
++            } else if (imp.showFiles) {
++                drawFiles(canvas, body);
++            } // otherwise the browser is showing in this area
++
++            // footer: found deck, status, or instructions
++            RectF foot = new RectF(0, h - footH, w, h);
++            float fp = footH * 0.12f;
++            if (imp.foundText != null && imp.pendingDeck == null) {
++                String what = imp.foundCards + " cards found" + (imp.foundFrom.isEmpty() ? "" : " (" + imp.foundFrom + ")")
++                        + (imp.foundHasCommander ? "  \u00b7  includes a commander" : "");
++                drawLayout(canvas, layout(imp.foundName, footH * 0.22f, cText, true, (int) (w * 0.46f), 1), fp * 2, foot.top + fp);
++                drawLayout(canvas, layout(what + "  \u00b7  import as:", footH * 0.16f, cDim, false, (int) (w * 0.46f), 2), fp * 2, foot.top + fp + footH * 0.32f);
++                float bw = w * 0.2f;
++                boolean likelyCommander = imp.foundHasCommander || imp.foundCards >= 98;
++                RectF b1 = new RectF(w - fp - bw, foot.top + fp, w - fp, foot.bottom - fp);
++                RectF b2 = new RectF(b1.left - fp - bw, foot.top + fp, b1.left - fp, foot.bottom - fp);
++                drawButton(canvas, likelyCommander ? b1 : b2, "Commander\ndeck", !imp.busy, IMP_AS_COMMANDER, likelyCommander ? cOk : Color.rgb(70, 74, 90));
++                drawButton(canvas, likelyCommander ? b2 : b1, "Constructed\ndeck", !imp.busy, IMP_AS_CONSTRUCTED, likelyCommander ? Color.rgb(70, 74, 90) : cOk);
++            } else {
++                String msg = !imp.status.isEmpty() ? imp.status
++                        : (url.contains("moxfield")
++                            ? "Open a deck, then choose Export and either Copy or Download. The decklist will show up here to import."
++                            : url.contains("archidekt")
++                                ? "Open a deck and copy its link (or use Export). It will show up here to import."
++                                : "Copy or download a decklist on any site and it will show up here to import.");
++                int col = imp.status.startsWith("Saved") ? Color.rgb(140, 220, 150) : cText;
++                drawLayout(canvas, layout(msg, footH * 0.19f, col, false, (int) (w - fp * 4), 3), fp * 2, foot.top + fp * 1.3f);
++            }
++        }
++
++        private void drawFiles(Canvas canvas, RectF area) {
++            fill.setColor(cBg);
++            canvas.drawRect(area, fill);
++            float pad = area.height() * 0.03f, rowH = area.height() * 0.11f;
++            drawText(canvas, "Decklists in your Downloads folder", area.left + pad * 2, area.top + pad * 2.2f, area.height() * 0.05f, cText, true, Paint.Align.LEFT);
++            if (imp.files.isEmpty()) {
++                drawText(canvas, "No .txt or .dck files in Downloads yet.", area.centerX(), area.centerY(), area.height() * 0.045f, cDim, false, Paint.Align.CENTER);
++                return;
++            }
++            float y = area.top + pad * 3.6f;
++            for (File f : imp.files) {
++                RectF r = new RectF(area.left + pad * 2, y, area.right - pad * 2, y + rowH - pad * 0.5f);
++                fill.setColor(f.equals(pressedTarget) ? cPanelHi : cPanel);
++                canvas.drawRoundRect(r, rowH * 0.15f, rowH * 0.15f, fill);
++                drawLayout(canvas, layout(f.getName(), rowH * 0.32f, cText, true, (int) (r.width() * 0.7f), 1), r.left + pad, r.top + rowH * 0.22f);
++                drawText(canvas, ago(f.lastModified()), r.right - pad, r.centerY() + rowH * 0.1f, rowH * 0.26f, cDim, false, Paint.Align.RIGHT);
++                addHit(r, f);
++                y += rowH;
++            }
++        }
++
++        private void drawCommanderPicker(Canvas canvas, RectF area) {
++            fill.setColor(cBg);
++            canvas.drawRect(area, fill);
++            float pad = area.height() * 0.03f;
++            drawText(canvas, "Which card is the commander?", area.left + pad * 2, area.top + pad * 2.4f, area.height() * 0.055f, cText, true, Paint.Align.LEFT);
++            RectF cancel = new RectF(area.right - pad * 2 - area.width() * 0.14f, area.top + pad, area.right - pad * 2, area.top + pad + area.height() * 0.09f);
++            drawChip(canvas, cancel, "Cancel", IMP_CANCEL_PICK, true, Color.rgb(96, 98, 112));
++            List<CardView> views = imp.candidateViews;
++            if (views.isEmpty()) {
++                drawText(canvas, "No legal commanders were found in this list. Try Import as Constructed.", area.centerX(), area.centerY(),
++                        area.height() * 0.04f, cDim, false, Paint.Align.CENTER);
++                return;
++            }
++            RectF grid = new RectF(area.left + pad, area.top + area.height() * 0.15f, area.right - pad, area.bottom - pad);
++            int n = views.size();
++            int cols = Math.min(n, 6);
++            float cw = Math.min((grid.width() - pad * (cols - 1)) / cols, (grid.height() - pad) / CARD_RATIO);
++            int rows = (int) Math.ceil(n / (double) cols);
++            if (rows > 1) cw = Math.min(cw, (grid.height() - pad * (rows - 1)) / rows / CARD_RATIO);
++            float chh = cw * CARD_RATIO;
++            for (int i = 0; i < n; i++) {
++                int row = i / cols, col = i % cols;
++                int inRow = Math.min(cols, n - row * cols);
++                float rowW = inRow * cw + (inRow - 1) * pad;
++                float left = grid.left + (grid.width() - rowW) / 2f + col * (cw + pad);
++                RectF r = new RectF(left, grid.top + row * (chh + pad), left + cw, grid.top + row * (chh + pad) + chh);
++                if (r.top > grid.bottom) break;
++                drawCard(canvas, views.get(i), r, imp.candidates.get(i).equals(pressedTarget));
++                addHit(r, imp.candidates.get(i));
++            }
++        }
++
++        void onPad(int key) {
++            DialogSnap d = dialog;
++            if (d != null) {
++                boolean list = !d.items.isEmpty();
++                int n = list ? d.items.size() : d.buttons.size();
++                switch (key) {
++                    case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_LEFT:
++                        if (n > 0) dialogCursor = (dialogCursor - 1 + n) % n; break;
++                    case KeyEvent.KEYCODE_DPAD_DOWN: case KeyEvent.KEYCODE_DPAD_RIGHT:
++                        if (n > 0) dialogCursor = (dialogCursor + 1) % n; break;
++                    case KeyEvent.KEYCODE_BUTTON_A:
++                        if (list) toggleDialogItem(d, dialogCursor); else pressDialogButton(d, dialogCursor);
++                        break;
++                    case KeyEvent.KEYCODE_BUTTON_X: pressDialogButton(d, 0); break;
++                    case KeyEvent.KEYCODE_BUTTON_B: if (!d.buttons.isEmpty()) pressDialogButton(d, d.buttons.size() - 1); break;
++                    default: break;
++                }
++                invalidate();
++                return;
++            }
++            if (!inGame) return;
++            List<CardView> cards = cardsFor(tab);
++            int n = cards == null ? 0 : cards.size();
++            switch (key) {
++                case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1: {
++                    Tab[] tabs = Tab.values();
++                    int i = (tab.ordinal() + (key == KeyEvent.KEYCODE_BUTTON_R1 ? 1 : tabs.length - 1)) % tabs.length;
++                    tab = tabs[i];
++                    cardCursor = 0;
++                    refresh();
++                    break;
++                }
++                case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
++                case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN: {
++                    if (n == 0) break;
++                    if (!cursorVisible) { cursorVisible = true; cardCursor = Math.min(cardCursor, n - 1); break; }
++                    int step = key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1
++                            : key == KeyEvent.KEYCODE_DPAD_UP ? -Math.max(1, gridCols) : Math.max(1, gridCols);
++                    cardCursor = Math.max(0, Math.min(n - 1, cardCursor + step));
++                    break;
++                }
++                case KeyEvent.KEYCODE_BUTTON_A:
++                    if (inspected != null) { inspected = null; break; }
++                    if (cursorVisible && n > 0) selectCard(cards.get(Math.min(cardCursor, n - 1)));
++                    else pressButton(true);
++                    break;
++                case KeyEvent.KEYCODE_BUTTON_B:
++                    if (inspected != null) inspected = null;
++                    else if (cursorVisible) cursorVisible = false;
++                    else pressButton(false);
++                    break;
++                case KeyEvent.KEYCODE_BUTTON_X:
++                    if (inspected != null) inspected = null;
++                    else if (cursorVisible && n > 0) inspected = cards.get(Math.min(cardCursor, n - 1));
++                    break;
++                case KeyEvent.KEYCODE_BUTTON_Y: undo(); break;
++                default: break;
++            }
++            if (cardCursor >= n) cardCursor = Math.max(0, n - 1);
++            invalidate();
++        }
++
++        private void drawDialog(Canvas canvas, DialogSnap d) {
++            int w = getWidth(), h = getHeight();
++            float pad = h * 0.025f;
++            float btnH = h * 0.13f;
++            RectF bodyArea = new RectF(pad, pad, w - pad, h - btnH - pad * 2);
++
++            // heading: title and message, with the card if the pop-up is about one
++            float textLeft = bodyArea.left;
++            float headBottom = bodyArea.top;
++            boolean hasList = !d.items.isEmpty();
++            if (d.card != null) {
++                float chh = hasList ? bodyArea.height() * 0.45f : bodyArea.height();
++                float cww = chh / CARD_RATIO;
++                RectF cr = new RectF(bodyArea.left, bodyArea.top, bodyArea.left + cww, bodyArea.top + chh);
++                drawCard(canvas, d.card, cr, false);
++                textLeft = cr.right + pad;
++                headBottom = cr.bottom;
++            }
++            int tw = (int) (bodyArea.right - textLeft);
++            float y = bodyArea.top;
++            if (!d.title.isEmpty()) {
++                StaticLayout tl = layout(d.title.replace("\n", " "), h * 0.04f, cText, true, tw, 3);
++                drawLayout(canvas, tl, textLeft, y);
++                y += tl.getHeight() + pad * 0.5f;
++            }
++            if (!d.message.isEmpty()) {
++                StaticLayout ml = layout(d.message, h * 0.03f, cText, false, tw, hasList ? 4 : 12);
++                drawLayout(canvas, ml, textLeft, y);
++                y += ml.getHeight() + pad * 0.5f;
++            }
++            if (d.maxChoices > 1) {
++                int selCount = 0;
++                for (Boolean b : d.selected) if (b) selCount++;
++                drawText(canvas, "Choose up to " + d.maxChoices + "  \u00b7  " + selCount + " selected", textLeft, y + h * 0.03f, h * 0.026f, cAccent, false, Paint.Align.LEFT);
++                y += h * 0.045f;
++            }
++            headBottom = Math.max(headBottom, y);
++
++            // choices: as cards if every choice is a card, otherwise as a list
++            if (hasList) {
++                RectF list = new RectF(bodyArea.left, headBottom + pad * 0.5f, bodyArea.right, bodyArea.bottom);
++                canvas.save();
++                canvas.clipRect(list);
++                boolean allCards = true;
++                for (CardView c : d.itemCards) if (c == null) { allCards = false; break; }
++                int n = d.items.size();
++                if (allCards) {
++                    float gp = pad * 0.6f;
++                    int cols = Math.max(1, Math.min(n, 7));
++                    float cw = Math.min((list.width() - gp * (cols - 1)) / cols, list.height() / CARD_RATIO);
++                    if (cw < list.width() * 0.13f) { cw = list.width() * 0.13f; cols = Math.max(1, (int) ((list.width() + gp) / (cw + gp))); }
++                    float chh = cw * CARD_RATIO;
++                    int rows = (int) Math.ceil(n / (double) cols);
++                    dialogContentH = rows * (chh + gp) - list.height();
++                    float top = list.top - dialogScroll;
++                    for (int i = 0; i < n; i++) {
++                        int row = i / cols, col = i % cols;
++                        int inRow = Math.min(cols, n - row * cols);
++                        float rowW = inRow * cw + (inRow - 1) * gp;
++                        float left = list.left + (list.width() - rowW) / 2f + col * (cw + gp);
++                        RectF r = new RectF(left, top + row * (chh + gp), left + cw, top + row * (chh + gp) + chh);
++                        if (r.bottom < list.top || r.top > list.bottom) continue;
++                        boolean sel = d.selected.get(i);
++                        drawCard(canvas, d.itemCards.get(i), r, sel);
++                        if (i == dialogCursor) {
++                            stroke.setColor(Color.rgb(90, 220, 255));
++                            stroke.setStrokeWidth(cw * 0.04f);
++                            canvas.drawRoundRect(r, cw * 0.05f, cw * 0.05f, stroke);
++                        }
++                        RectF hr = new RectF(r);
++                        if (hr.intersect(list)) addHit(hr, DLG_ITEM + i);
++                    }
++                } else {
++                    float rowH = h * 0.085f;
++                    dialogContentH = n * rowH - list.height();
++                    float top = list.top - dialogScroll;
++                    for (int i = 0; i < n; i++) {
++                        RectF r = new RectF(list.left, top + i * rowH, list.right, top + (i + 1) * rowH - pad * 0.3f);
++                        if (r.bottom < list.top || r.top > list.bottom) continue;
++                        boolean sel = d.selected.get(i);
++                        fill.setColor(sel ? Color.rgb(70, 60, 30) : (i == dialogCursor ? cPanelHi : cPanel));
++                        canvas.drawRoundRect(r, rowH * 0.15f, rowH * 0.15f, fill);
++                        if (sel || i == dialogCursor) {
++                            stroke.setColor(sel ? cAccent : Color.rgb(90, 220, 255));
++                            stroke.setStrokeWidth(h * 0.004f);
++                            canvas.drawRoundRect(r, rowH * 0.15f, rowH * 0.15f, stroke);
++                        }
++                        float tx = r.left + pad;
++                        CardView ic = d.itemCards.get(i);
++                        if (ic != null) {
++                            float thH = r.height() - pad * 0.4f, thW = thH / CARD_RATIO;
++                            drawCard(canvas, ic, new RectF(tx, r.top + pad * 0.2f, tx + thW, r.top + pad * 0.2f + thH), false);
++                            tx += thW + pad;
++                        }
++                        drawLayout(canvas, layout(d.items.get(i), rowH * 0.3f, cText, sel, (int) (r.right - tx - pad), 2),
++                                tx, r.top + rowH * 0.18f);
++                        RectF hr = new RectF(r);
++                        if (hr.intersect(list)) addHit(hr, DLG_ITEM + i);
++                    }
++                }
++                canvas.restore();
++                dialogContentH = Math.max(0, dialogContentH);
++            } else {
++                dialogContentH = 0;
++            }
++
++            // buttons
++            int nb = d.buttons.size();
++            if (nb > 0) {
++                float gap = pad;
++                float bw = Math.min(w * 0.3f, (w - pad * 2 - gap * (nb - 1)) / nb);
++                float total = nb * bw + (nb - 1) * gap;
++                float x = (w - total) / 2f;
++                for (int i = 0; i < nb; i++) {
++                    RectF r = new RectF(x, h - pad - btnH, x + bw, h - pad);
++                    boolean primary = i == 0;
++                    drawButton(canvas, r, d.buttons.get(i), d.enabled.get(i), DLG_BTN + i, primary ? cOk : Color.rgb(96, 98, 112));
++                    if (!hasList && i == dialogCursor) {
++                        stroke.setColor(Color.rgb(90, 220, 255));
++                        stroke.setStrokeWidth(h * 0.005f);
++                        canvas.drawRoundRect(r, r.height() * 0.18f, r.height() * 0.18f, stroke);
++                    }
++                    x += bw + gap;
++                }
++            }
++        }
++
++        private void drawStrip(Canvas canvas) {
++            int w = getWidth();
++            float sh = stripH(), pad = sh * 0.08f;
++            int n = Math.max(1, players.size());
++            float cw = (w - pad * (n + 1)) / n;
++            for (int i = 0; i < players.size(); i++) {
++                PlayerInfo p = players.get(i);
++                RectF r = new RectF(pad + i * (cw + pad), pad, pad + i * (cw + pad) + cw, sh - pad);
++                float rad = sh * 0.12f;
++                fill.setColor(p.active ? cPanelHi : cPanel);
++                canvas.drawRoundRect(r, rad, rad, fill);
++                if (p.active) {
++                    stroke.setColor(cAccent);
++                    stroke.setStrokeWidth(sh * 0.035f);
++                    canvas.drawRoundRect(r, rad, rad, stroke);
++                }
++                String name = (p.isMe ? "You" : p.name) + (p.active ? "  • turn" : "");
++                float tx = r.left + sh * 0.15f;
++                drawLayout(canvas, layout(name, sh * 0.24f, p.lost ? cDim : cText, true, (int) (r.width() * 0.62f), 1), tx, r.top + sh * 0.05f);
++                int lifeColor = p.lost ? cDim : (p.life <= 10 ? Color.rgb(255, 110, 100) : cText);
++                drawText(canvas, String.valueOf(p.life), r.right - sh * 0.15f, r.top + sh * 0.38f, sh * 0.34f, lifeColor, true, Paint.Align.RIGHT);
++                String detail = p.hand + " in hand   cmdr dmg " + p.cmdTaken + (p.counters.isEmpty() ? "" : "   " + p.counters);
++                int dColor = p.cmdTaken >= 15 ? Color.rgb(255, 150, 120) : cDim;
++                drawLayout(canvas, layout(detail, sh * 0.19f, dColor, false, (int) (r.width() - sh * 0.3f), 1), tx, r.top + sh * 0.47f);
++            }
++        }
++
++        private List<CardView> cardsFor(Tab t) {
++            switch (t) {
++                case HAND: return hand;
++                case COMMAND: return command;
++                case GRAVE: return grave;
++                case EXILE: return exile;
++                default: return null;
++            }
++        }
++
++        private void drawTabs(Canvas canvas) {
++            int w = getWidth();
++            float top = stripH(), th = tabH();
++            Tab[] tabs = Tab.values();
++            float tw = (float) w / tabs.length;
++            for (int i = 0; i < tabs.length; i++) {
++                Tab t = tabs[i];
++                RectF r = new RectF(i * tw, top, (i + 1) * tw, top + th);
++                boolean sel = t == tab;
++                fill.setColor(sel ? cPanelHi : cBg);
++                canvas.drawRect(r, fill);
++                if (sel) {
++                    fill.setColor(cAccent);
++                    canvas.drawRect(r.left + tw * 0.15f, r.bottom - th * 0.07f, r.right - tw * 0.15f, r.bottom, fill);
++                }
++                List<CardView> l = cardsFor(t);
++                int count = l != null ? l.size() : (t == Tab.STACK ? stack.size() : -1);
++                boolean hasSelectable = false;
++                if (isSelecting && l != null) {
++                    for (CardView c : l) if (selectableIds.contains(c.getId())) { hasSelectable = true; break; }
++                }
++                String label = t.label + (count >= 0 ? " " + count : "");
++                int color = hasSelectable ? cAccent : (t == Tab.STACK && count > 0 && !sel ? Color.rgb(140, 190, 255) : (sel ? cText : cDim));
++                drawText(canvas, label, r.centerX(), r.centerY() + th * 0.13f, th * 0.34f, color, sel, Paint.Align.CENTER);
++                addHit(r, t);
++            }
++        }
++
++        private float clampScroll(RectF area) {
++            int i = tab.ordinal();
++            scroll[i] = Math.max(0, Math.min(scroll[i], contentHeight - area.height()));
++            return scroll[i];
++        }
++
++        private void drawCardGrid(Canvas canvas, RectF area, List<CardView> cards, String empty) {
++            float w = area.width(), pad = w * 0.012f;
++            int n = cards.size();
++            if (n == 0) {
++                contentHeight = 0;
++                drawText(canvas, empty, area.centerX(), area.centerY(), getHeight() * 0.03f, cDim, false, Paint.Align.CENTER);
++                return;
++            }
++            float areaW = w - pad * 2, areaH = area.height() - pad * 2;
++            // biggest cards that fit with no scrolling; below minW, keep minW and scroll instead
++            float minW = w * 0.15f;
++            float best = 0; int bestCols = n;
++            for (int rows = 1; rows <= 4; rows++) {
++                int cols = (int) Math.ceil(n / (double) rows);
++                float cw = Math.min((areaW - pad * (cols - 1)) / cols, ((areaH - pad * (rows - 1)) / rows) / CARD_RATIO);
++                if (cw > best) { best = cw; bestCols = cols; }
++            }
++            float cw = best;
++            if (cw < minW) {
++                cw = minW;
++                bestCols = Math.max(1, (int) ((areaW + pad) / (cw + pad)));
++            }
++            float ch = cw * CARD_RATIO;
++            int rows = (int) Math.ceil(n / (double) bestCols);
++            float gridH = rows * ch + (rows - 1) * pad;
++            contentHeight = gridH + pad * 2;
++            gridCols = bestCols;
++            if (cursorVisible && gridH >= areaH) { // keep the controller cursor in view
++                float rowTop = (cardCursor / bestCols) * (ch + pad);
++                int si = tab.ordinal();
++                if (rowTop < scroll[si]) scroll[si] = rowTop;
++                if (rowTop + ch > scroll[si] + areaH) scroll[si] = rowTop + ch - areaH;
++            }
++            float sc = clampScroll(area);
++            float top = gridH < areaH ? area.top + pad + (areaH - gridH) / 2f : area.top + pad - sc;
++            float radius = cw * 0.045f;
++            for (int i = 0; i < n; i++) {
++                int row = i / bestCols, col = i % bestCols;
++                int inRow = Math.min(bestCols, n - row * bestCols);
++                float rowW = inRow * cw + (inRow - 1) * pad;
++                float left = area.left + (w - rowW) / 2f + col * (cw + pad);
++                float y = top + row * (ch + pad);
++                RectF r = new RectF(left, y, left + cw, y + ch);
++                if (r.bottom < area.top || r.top > area.bottom) continue;
++                CardView c = cards.get(i);
++                boolean pressed = c.equals(pressedTarget);
++                if (pressed) r.inset(-cw * 0.025f, -ch * 0.025f);
++                boolean sel = selectableIds.contains(c.getId());
++                drawCard(canvas, c, r, sel || pressed);
++                if (cursorVisible && i == cardCursor) {
++                    stroke.setColor(Color.rgb(90, 220, 255));
++                    stroke.setStrokeWidth(cw * 0.04f);
++                    RectF cr2 = new RectF(r);
++                    cr2.inset(-cw * 0.02f, -cw * 0.02f);
++                    canvas.drawRoundRect(cr2, cw * 0.06f, cw * 0.06f, stroke);
++                }
++                if (isSelecting && !sel) canvas.drawRoundRect(r, radius, radius, dimPaint);
++                if (tab == Tab.COMMAND && meView != null) {
++                    int cast = 0;
++                    try { cast = meView.getCommanderCast(c); } catch (Throwable ignored) {}
++                    if (cast > 0) {
++                        RectF lr = new RectF(r.left + cw * 0.06f, r.bottom - ch * 0.12f, r.right - cw * 0.06f, r.bottom - ch * 0.03f);
++                        fill.setColor(Color.argb(210, 0, 0, 0));
++                        canvas.drawRoundRect(lr, lr.height() / 2, lr.height() / 2, fill);
++                        drawText(canvas, "cast " + cast + "x   tax +" + (2 * cast), lr.centerX(), lr.centerY() + lr.height() * 0.22f,
++                                lr.height() * 0.6f, cAccent, true, Paint.Align.CENTER);
++                    }
++                }
++                RectF hitR = new RectF(r);
++                if (hitR.intersect(area)) addHit(hitR, c);
++            }
++        }
++
++        private void drawStack(Canvas canvas, RectF area) {
++            float pad = area.width() * 0.012f, rowH = getHeight() * 0.14f;
++            if (stack.isEmpty()) {
++                contentHeight = 0;
++                drawText(canvas, "The stack is empty", area.centerX(), area.centerY(), getHeight() * 0.03f, cDim, false, Paint.Align.CENTER);
++                return;
++            }
++            contentHeight = stack.size() * (rowH + pad) + pad;
++            float y = area.top + pad - clampScroll(area);
++            for (int i = 0; i < stack.size(); i++) {
++                StackItemView s = stack.get(i);
++                RectF r = new RectF(area.left + pad, y, area.right - pad, y + rowH);
++                y += rowH + pad;
++                if (r.bottom < area.top || r.top > area.bottom) continue;
++                fill.setColor(s.equals(pressedTarget) ? cPanelHi : cPanel);
++                canvas.drawRoundRect(r, rowH * 0.1f, rowH * 0.1f, fill);
++                CardView src = null;
++                try { src = s.getSourceCard(); } catch (Throwable ignored) {}
++                float thumbH = rowH - pad * 2, thumbW = thumbH / CARD_RATIO;
++                RectF tr = new RectF(r.left + pad, r.top + pad, r.left + pad + thumbW, r.top + pad + thumbH);
++                if (src != null) drawCard(canvas, src, tr, false);
++                String who = "";
++                try { who = s.getActivatingPlayer() == null ? "" : s.getActivatingPlayer().getName(); } catch (Throwable ignored) {}
++                String head = (i == 0 ? "Resolves next  •  " : "") + who;
++                float tx = tr.right + pad * 1.5f;
++                int tw = (int) (r.right - tx - pad);
++                drawText(canvas, head, tx, r.top + rowH * 0.24f, rowH * 0.15f, i == 0 ? cAccent : cDim, true, Paint.Align.LEFT);
++                String body = "";
++                try { body = s.getText(); } catch (Throwable ignored) {}
++                drawLayout(canvas, layout(body, rowH * 0.15f, cText, false, tw, 3), tx, r.top + rowH * 0.32f);
++                RectF hitR = new RectF(r);
++                if (hitR.intersect(area)) addHit(hitR, s);
++            }
++        }
++
++        private void drawLog(Canvas canvas, RectF area) {
++            float pad = area.width() * 0.02f;
++            int tw = (int) (area.width() - pad * 2);
++            if (log.isEmpty()) {
++                contentHeight = 0;
++                drawText(canvas, "Nothing has happened yet", area.centerX(), area.centerY(), getHeight() * 0.03f, cDim, false, Paint.Align.CENTER);
++                return;
++            }
++            List<StaticLayout> ls = new ArrayList<>();
++            float total = pad;
++            for (String line : log) {
++                StaticLayout l = layout(line, getHeight() * 0.026f, cText, false, tw, 0);
++                ls.add(l);
++                total += l.getHeight() + pad * 0.6f;
++            }
++            contentHeight = total;
++            float y = area.top + pad - clampScroll(area);
++            for (int i = 0; i < ls.size(); i++) {
++                StaticLayout l = ls.get(i);
++                if (y + l.getHeight() > area.top && y < area.bottom) drawLayout(canvas, l, area.left + pad, y);
++                y += l.getHeight() + pad * 0.6f;
++                if (i == 0) { // divider under the newest entry
++                    fill.setColor(cPanelHi);
++                    canvas.drawRect(area.left + pad, y - pad * 0.35f, area.right - pad, y - pad * 0.3f, fill);
++                }
++            }
++        }
++
++        private void drawOptions(Canvas canvas, RectF area) {
++            contentHeight = 0;
++            float pad = area.width() * 0.02f, rowH = getHeight() * 0.105f;
++            Object[][] rows = {
++                {OPT_HIDE_HAND, "Hide the hand on the top screen", "Gives the battlefield more room. Applies from your next game.",
++                        prefs.getBoolean(PREF_HIDE_TOP_HAND, false)},
++                {OPT_MIRROR, "Show zoomed cards here", "When you zoom a card on the top screen, also show it large on this screen.",
++                        prefs.getBoolean(PREF_MIRROR_ZOOM, true)},
++                {OPT_SORT, "Sort my hand", "Lands first, then by mana value.", prefs.getBoolean(PREF_SORT_HAND, true)},
++                {OPT_SKIP_AI, "Skip \u201cAI can't play these cards\u201d", "Closes that notice automatically at the start of a game.",
++                        prefs.getBoolean(PREF_SKIP_AI_WARNING, false)},
++            };
++            float y = area.top + pad;
++            for (Object[] row : rows) {
++                RectF r = new RectF(area.left + pad, y, area.right - pad, y + rowH);
++                fill.setColor(row[0].equals(pressedTarget) ? cPanelHi : cPanel);
++                canvas.drawRoundRect(r, rowH * 0.12f, rowH * 0.12f, fill);
++                drawText(canvas, (String) row[1], r.left + pad, r.top + rowH * 0.42f, rowH * 0.22f, cText, true, Paint.Align.LEFT);
++                drawText(canvas, (String) row[2], r.left + pad, r.top + rowH * 0.75f, rowH * 0.16f, cDim, false, Paint.Align.LEFT);
++                boolean on = (Boolean) row[3];
++                RectF sw = new RectF(r.right - pad - rowH * 0.9f, r.centerY() - rowH * 0.2f, r.right - pad, r.centerY() + rowH * 0.2f);
++                fill.setColor(on ? cOk : Color.rgb(70, 72, 84));
++                canvas.drawRoundRect(sw, sw.height() / 2, sw.height() / 2, fill);
++                fill.setColor(Color.WHITE);
++                float knobX = on ? sw.right - sw.height() / 2 : sw.left + sw.height() / 2;
++                canvas.drawCircle(knobX, sw.centerY(), sw.height() * 0.4f, fill);
++                addHit(r, row[0]);
++                y += rowH + pad * 0.6f;
++            }
++            drawText(canvas, "Controller: A play / OK \u00b7 B cancel \u00b7 X zoom \u00b7 Y undo \u00b7 L1/R1 tabs \u00b7 D-pad move",
++                    area.centerX(), y + pad * 1.5f, getHeight() * 0.024f, cDim, false, Paint.Align.CENTER);
++        }
++
++        private void drawInspector(Canvas canvas, RectF area) {
++            fill.setColor(Color.rgb(8, 8, 10));
++            canvas.drawRect(area, fill);
++            float pad = area.height() * 0.03f;
++            float ch = area.height() - pad * 2, cw = ch / CARD_RATIO;
++            RectF r = new RectF(area.left + pad, area.top + pad, area.left + pad + cw, area.top + pad + ch);
++            drawCard(canvas, inspected, r, false);
++            float tx = r.right + pad * 1.5f;
++            int tw = (int) (area.right - tx - pad);
++            CardView.CardStateView s = inspected.getCurrentState();
++            String name = "", cost = "", type = "", oracle = "", pt = "";
++            try { name = s.getName(); } catch (Throwable ignored) {}
++            try { cost = s.getManaCost() == null ? "" : s.getManaCost().toString(); } catch (Throwable ignored) {}
++            try { type = s.getType() == null ? "" : s.getType().toString(); } catch (Throwable ignored) {}
++            try { oracle = s.getOracleText(); } catch (Throwable ignored) {}
++            try { if (s.isCreature()) pt = s.getPower() + " / " + s.getToughness(); } catch (Throwable ignored) {}
++            float y = r.top;
++            StaticLayout nl = layout(name + (cost.isEmpty() ? "" : "   " + cost), area.height() * 0.045f, cText, true, tw, 3);
++            drawLayout(canvas, nl, tx, y);
++            y += nl.getHeight() + pad * 0.6f;
++            StaticLayout tl = layout(type + (pt.isEmpty() ? "" : "   " + pt), area.height() * 0.032f, cAccent, false, tw, 2);
++            drawLayout(canvas, tl, tx, y);
++            y += tl.getHeight() + pad;
++            if (oracle != null && !oracle.isEmpty()) {
++                StaticLayout ol = layout(oracle, area.height() * 0.032f, cText, false, tw, 0);
++                canvas.save();
++                canvas.translate(tx, y);
++                canvas.clipRect(0, 0, tw, area.bottom - y - pad * 2);
++                ol.draw(canvas);
++                canvas.restore();
++            }
++            drawText(canvas, "tap anywhere to close", tx, area.bottom - pad, area.height() * 0.026f, cDim, false, Paint.Align.LEFT);
++        }
++
++        private void drawPrompt(Canvas canvas) {
++            int w = getWidth(), h = getHeight();
++            float ph = promptH(), top = h - ph, pad = ph * 0.1f;
++            fill.setColor(cPanel);
++            canvas.drawRect(0, top, w, h, fill);
++            float bw = w * 0.2f;
++            RectF ok = new RectF(pad, top + pad, pad + bw, h - pad);
++            RectF cancel = new RectF(w - pad - bw, top + pad, w - pad, h - pad);
++            drawButton(canvas, ok, okText, okEnabled, BTN_OK, cOk);
++            drawButton(canvas, cancel, cancelText, cancelEnabled, BTN_CANCEL, Color.rgb(96, 98, 112));
++            float msgLeft = ok.right + pad * 2, msgRight = cancel.left - pad * 2;
++            boolean showUndo = undoAvail && (cancelText == null || !cancelText.toLowerCase().startsWith("undo"));
++            if (showUndo) {
++                RectF ur = new RectF(cancel.left - pad - ph * 1.1f, top + pad * 1.6f, cancel.left - pad, h - pad * 1.6f);
++                drawButton(canvas, ur, "Undo", true, BTN_UNDO, Color.rgb(120, 90, 60));
++                msgRight = ur.left - pad * 2;
++            }
++            String msg = promptMsg.replace("\r", "").replaceAll("\\s*\n+\\s*", "  \u00b7  ").trim();
++            int mw = (int) (msgRight - msgLeft);
++            float size = ph * 0.2f;
++            StaticLayout ml = layout(msg, size, cText, false, mw, 0);
++            while (ml.getLineCount() > 3 && size > ph * 0.12f) {
++                size *= 0.9f;
++                ml = layout(msg, size, cText, false, mw, 0);
++            }
++            if (ml.getLineCount() > 3) ml = layout(msg, size, cText, false, mw, 3);
++            drawLayout(canvas, ml, msgLeft, top + (ph - ml.getHeight()) / 2f);
++        }
++
++        private void drawButton(Canvas canvas, RectF r, String label, boolean enabled, int id, int color) {
++            if (label == null || label.isEmpty()) return;
++            boolean pressed = Integer.valueOf(id).equals(pressedTarget);
++            fill.setColor(enabled ? (pressed ? Color.rgb(230, 230, 235) : color) : Color.rgb(48, 50, 60));
++            canvas.drawRoundRect(r, r.height() * 0.18f, r.height() * 0.18f, fill);
++            text.setTextSize(r.height() * 0.3f);
++            text.setFakeBoldText(true);
++            text.setColor(enabled ? (pressed ? Color.BLACK : Color.WHITE) : cDim);
++            text.setTextAlign(Paint.Align.CENTER);
++            String[] lines = label.split("\n");
++            float lh = text.getFontSpacing();
++            float y0 = r.centerY() - (lines.length - 1) * lh / 2f + lh * 0.33f;
++            for (int i = 0; i < lines.length; i++) {
++                String t = TextUtils.ellipsize(lines[i], text, r.width() * 0.92f, TextUtils.TruncateAt.END).toString();
++                canvas.drawText(t, r.centerX(), y0 + i * lh, text);
++            }
++            text.setTextAlign(Paint.Align.LEFT);
++            text.setFakeBoldText(false);
++            if (enabled) addHit(r, id);
++        }
++
++        private void drawCard(Canvas canvas, CardView c, RectF r, boolean highlight) {
++            float radius = r.width() * 0.045f;
++            Bitmap b = bitmapFor(imageKey(c));
++            if (b != null) {
++                canvas.save();
++                Path clip = new Path();
++                clip.addRoundRect(r, radius, radius, Path.Direction.CW);
++                canvas.clipPath(clip);
++                canvas.drawBitmap(b, null, r, bmpPaint);
++                canvas.restore();
++            } else {
++                fill.setColor(Color.rgb(38, 38, 46));
++                canvas.drawRoundRect(r, radius, radius, fill);
++                drawCardText(canvas, c, r);
++            }
++            stroke.setStrokeWidth(highlight ? r.width() * 0.035f : r.width() * 0.012f);
++            stroke.setColor(highlight ? cAccent : Color.rgb(10, 10, 10));
++            canvas.drawRoundRect(r, radius, radius, stroke);
++        }
++
++        private void drawCardText(Canvas canvas, CardView c, RectF r) {
++            CardView.CardStateView s = c.getCurrentState();
++            String name = "?", cost = "", type = "", oracle = "";
++            try { name = s.getName(); } catch (Throwable ignored) {}
++            try { cost = s.getManaCost() == null ? "" : s.getManaCost().toString(); } catch (Throwable ignored) {}
++            try { type = s.getType() == null ? "" : s.getType().toString(); } catch (Throwable ignored) {}
++            try { oracle = s.getOracleText(); } catch (Throwable ignored) {}
++            float inner = r.width() * 0.08f;
++            int tw = (int) (r.width() - inner * 2);
++            if (tw <= 0) return;
++            canvas.save();
++            canvas.clipRect(r);
++            canvas.translate(r.left + inner, r.top + inner);
++            StaticLayout nl = layout(name + (cost.isEmpty() ? "" : "  " + cost), r.width() * 0.085f, cText, true, tw, 3);
++            nl.draw(canvas);
++            canvas.translate(0, nl.getHeight() + inner * 0.5f);
++            StaticLayout tl = layout(type, r.width() * 0.062f, Color.rgb(220, 220, 225), false, tw, 2);
++            tl.draw(canvas);
++            canvas.translate(0, tl.getHeight() + inner * 0.5f);
++            if (oracle != null && !oracle.isEmpty()) {
++                layout(oracle, r.width() * 0.062f, Color.rgb(220, 220, 225), false, tw, 0).draw(canvas);
++            }
++            canvas.restore();
++        }
++    }
++}
+diff --git a/forge-gui-android/src/forge/app/Main.java b/forge-gui-android/src/forge/app/Main.java
+index 28d949d8..4dd68327 100644
+--- a/forge-gui-android/src/forge/app/Main.java
++++ b/forge-gui-android/src/forge/app/Main.java
+@@ -172,6 +172,40 @@ public class Main extends AndroidApplication {
+         try {
+             super.onResume();
+         } catch (Exception ignore) {}
++        showHandPresentation();
++    }
++
++    // ---- Forge Dual: hand on the secondary screen ----
++    private HandPresentation handPresentation;
++
++    private void showHandPresentation() {
++        try {
++            if (handPresentation != null && handPresentation.isShowing()) return;
++            forge.screens.match.views.DualScreenFlags.hideTopHand = false; // only hide the top hand when the bottom screen is in use
++            android.hardware.display.DisplayManager dm =
++                    (android.hardware.display.DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
++            Display[] displays = dm.getDisplays(android.hardware.display.DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
++            Display mine = getWindowManager().getDefaultDisplay();
++            for (Display d : displays) {
++                if (d.getDisplayId() == mine.getDisplayId()) continue;
++                handPresentation = new HandPresentation(this, d);
++                handPresentation.show();
++                return;
++            }
++        } catch (Throwable t) {
++            netLog.warn("[dual] could not show hand presentation: {}", t.toString());
++            handPresentation = null;
++        }
++    }
++
++    private void hideHandPresentation() {
++        try {
++            if (handPresentation != null) {
++                handPresentation.dismiss();
++                handPresentation.release();
++            }
++        } catch (Throwable ignored) {}
++        handPresentation = null;
+     }
+ 
+     @Override
+@@ -610,6 +644,7 @@ public class Main extends AndroidApplication {
+     @Override
+     protected void onPause() {
+         netLog.info("[lifecycle] onPause");
++        hideHandPresentation();
+         super.onPause();
+ 
+         /*ForgePreferences prefs = FModel.getPreferences();
+@@ -807,7 +842,7 @@ public class Main extends AndroidApplication {
+                     return true;
+                 } else {
+                     Intent intent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+-                    intent.setData(PublicFileProvider.getUriForFile(getContext(), "com.mydomain.publicfileprovider", new File(filename)));
++                    intent.setData(PublicFileProvider.getUriForFile(getContext(), "forge.app.dual.publicfileprovider", new File(filename)));
+                     intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                     startActivity(intent);
+                     return true;
+diff --git a/forge-gui-mobile/src/forge/Forge.java b/forge-gui-mobile/src/forge/Forge.java
+index 48f15c73..5aa8c75e 100644
+--- a/forge-gui-mobile/src/forge/Forge.java
++++ b/forge-gui-mobile/src/forge/Forge.java
+@@ -1714,6 +1714,16 @@ public class Forge implements ApplicationListener {
+                         return; //adventure only
+                     if (!keyDown)
+                         return; //prevent keyup on forgescene
++                    if (forge.screens.match.views.DualScreenFlags.gamepad != null && currentScreen instanceof MatchScreen) {
++                        com.badlogic.gdx.controllers.ControllerMapping m = controller.getMapping();
++                        int k = buttonIndex == m.buttonA ? Keys.BUTTON_A : buttonIndex == m.buttonB ? Keys.BUTTON_B
++                                : buttonIndex == m.buttonX ? Keys.BUTTON_X : buttonIndex == m.buttonY ? Keys.BUTTON_Y
++                                : buttonIndex == m.buttonL1 ? Keys.BUTTON_L1 : buttonIndex == m.buttonR1 ? Keys.BUTTON_R1
++                                : buttonIndex == m.buttonL2 ? Keys.BUTTON_L2 : buttonIndex == m.buttonR2 ? Keys.BUTTON_R2
++                                : buttonIndex == m.buttonDpadUp ? Keys.DPAD_UP : buttonIndex == m.buttonDpadDown ? Keys.DPAD_DOWN
++                                : buttonIndex == m.buttonDpadLeft ? Keys.DPAD_LEFT : buttonIndex == m.buttonDpadRight ? Keys.DPAD_RIGHT : -1;
++                        if (k != -1 && forge.screens.match.views.DualScreenFlags.gamepad.test(k)) return;
++                    }
+                     //overlay shoud have priority
+                     FContainer container = FOverlay.getTopOverlay();
+                     if (container == null) {
+diff --git a/forge-gui-mobile/src/forge/assets/ImageCache.java b/forge-gui-mobile/src/forge/assets/ImageCache.java
+index e426ff51..e79d3fd8 100644
+--- a/forge-gui-mobile/src/forge/assets/ImageCache.java
++++ b/forge-gui-mobile/src/forge/assets/ImageCache.java
+@@ -359,7 +359,7 @@ public class ImageCache {
+     /**
+      * Helper for normalizing imageKey
+      */
+-    private static String normalizeImageKey(String imageKey) {
++    public static String normalizeImageKey(String imageKey) {
+         if (StringUtils.isBlank(imageKey)) return "";
+ 
+         // detect suffixes
+diff --git a/forge-gui-mobile/src/forge/card/CardZoom.java b/forge-gui-mobile/src/forge/card/CardZoom.java
+index 5c10eb15..6c14009f 100644
+--- a/forge-gui-mobile/src/forge/card/CardZoom.java
++++ b/forge-gui-mobile/src/forge/card/CardZoom.java
+@@ -498,6 +498,10 @@ public class CardZoom extends FOverlay {
+     }
+ 
+     private static void onCardChanged() {
++        if (currentCard != null) {
++            forge.screens.match.views.DualScreenFlags.lastZoomed = currentCard;
++            forge.screens.match.views.DualScreenFlags.lastZoomedAt = System.currentTimeMillis();
++        }
+         mutateIconBounds = null;
+         if (activateHandler != null) {
+             currentActivateAction = activateHandler.getActivateAction(currentIndex);
+diff --git a/forge-gui-mobile/src/forge/deck/FDeckEditor.java b/forge-gui-mobile/src/forge/deck/FDeckEditor.java
+index 603d078e..93e17e96 100644
+--- a/forge-gui-mobile/src/forge/deck/FDeckEditor.java
++++ b/forge-gui-mobile/src/forge/deck/FDeckEditor.java
+@@ -1119,6 +1119,24 @@ public class FDeckEditor extends TabPageScreen<FDeckEditor> {
+     public boolean isLimitedEditor() {
+         return editorConfig.isLimited();
+     }
++
++    /** Forge Dual: the card currently selected on the open page (catalog or deck), or null. */
++    public PaperCard dualSelectedCard() {
++        TabPage<FDeckEditor> page = getSelectedPage();
++        if (page instanceof CardManagerPage) {
++            CardManagerPage cp = (CardManagerPage) page;
++            if (cp.cardManager != null) {
++                Object o = cp.cardManager.getSelectedItem();
++                if (o instanceof PaperCard) return (PaperCard) o;
++            }
++        }
++        return null;
++    }
++
++    /** Forge Dual: the game type this editor builds decks for. */
++    public GameType dualGameType() {
++        return editorConfig.getGameType();
++    }
+     public boolean isCommanderEditor() {
+         return editorConfig.hasCommander();
+     }
+diff --git a/forge-gui-mobile/src/forge/screens/LaunchScreen.java b/forge-gui-mobile/src/forge/screens/LaunchScreen.java
+index ab729852..6a010d8e 100644
+--- a/forge-gui-mobile/src/forge/screens/LaunchScreen.java
++++ b/forge-gui-mobile/src/forge/screens/LaunchScreen.java
+@@ -46,6 +46,14 @@ public abstract class LaunchScreen extends FScreen {
+     protected abstract void doLayoutAboveBtnStart(float startY, float width, float height);
+     protected abstract void startMatch();
+ 
++    /** Forge Dual: start this screen's game from the second screen, if it's ready to start. */
++    public boolean dualStart() {
++        if (!btnStart.isVisible() || !btnStart.isEnabled() || Forge.isLoadingaMatch()) return false;
++        btnStart.setEnabled(false);
++        startMatch();
++        return true;
++    }
++
+     protected class StartButton extends FDisplayObject {
+         private boolean pressed;
+ 
+diff --git a/forge-gui-mobile/src/forge/screens/home/HomeScreen.java b/forge-gui-mobile/src/forge/screens/home/HomeScreen.java
+index 16d4032a..34355ef9 100644
+--- a/forge-gui-mobile/src/forge/screens/home/HomeScreen.java
++++ b/forge-gui-mobile/src/forge/screens/home/HomeScreen.java
+@@ -86,23 +86,7 @@ public class HomeScreen extends FScreen {
+             Forge.lastButtonIndex = activeButtonIndex;
+             OnlineScreen.Lobby.open();
+         });
+-        addButton(Forge.getLocalizer().getMessage("lblDeckManager"), e -> {
+-            activeButtonIndex = 3;
+-            Forge.lastButtonIndex = activeButtonIndex;
+-            if (deckManager == null) {
+-                deckManager = new FDeckChooser(GameType.DeckManager, false, null) {
+-                    @Override
+-                    protected float doLandscapeLayout(float width, float height) {
+-                        //don't show header in landscape mode
+-                        getHeader().setBounds(0, 0, 0, 0);
+-                        doLayout(0, width, height);
+-                        return 0;
+-                    }
+-                };
+-                deckManager.setHeaderCaption(Forge.getLocalizer().getMessage("lblDeckManager"));
+-            }
+-            Forge.openScreen(deckManager);
+-        });
++        addButton(Forge.getLocalizer().getMessage("lblDeckManager"), e -> openDeckManager());
+         addButton(Forge.getLocalizer().getMessage("lblAchievements"), e -> {
+             activeButtonIndex = 4;
+             Forge.lastButtonIndex = activeButtonIndex;
+@@ -347,4 +331,23 @@ public class HomeScreen extends FScreen {
+             }
+         }
+     }
++
++    /** Opens the Deck Manager (also used by Forge Dual's second screen). */
++    public void openDeckManager() {
++        activeButtonIndex = 3;
++        Forge.lastButtonIndex = activeButtonIndex;
++        if (deckManager == null) {
++            deckManager = new FDeckChooser(GameType.DeckManager, false, null) {
++                @Override
++                protected float doLandscapeLayout(float width, float height) {
++                    //don't show header in landscape mode
++                    getHeader().setBounds(0, 0, 0, 0);
++                    doLayout(0, width, height);
++                    return 0;
++                }
++            };
++            deckManager.setHeaderCaption(Forge.getLocalizer().getMessage("lblDeckManager"));
++        }
++        Forge.openScreen(deckManager);
++    }
+ }
+diff --git a/forge-gui-mobile/src/forge/screens/match/views/DualScreenFlags.java b/forge-gui-mobile/src/forge/screens/match/views/DualScreenFlags.java
+new file mode 100644
+index 00000000..dffbca22
+--- /dev/null
++++ b/forge-gui-mobile/src/forge/screens/match/views/DualScreenFlags.java
+@@ -0,0 +1,19 @@
++package forge.screens.match.views;
++
++/** Forge Dual: lightweight settings shared with the second screen (no static setup, safe to touch at any time). */
++public final class DualScreenFlags {
++    /** When the hand is on the second screen, don't open it on the main screen by default. */
++    public static volatile boolean hideTopHand = false;
++
++    /** The card most recently shown in the main screen's zoom view. */
++    public static volatile forge.game.card.CardView lastZoomed;
++    public static volatile long lastZoomedAt;
++
++    /** Bumped whenever a pop-up opens or closes. */
++    public static volatile int overlayVersion;
++
++    /** If set, the second screen gets first go at controller buttons during a match (libGDX key codes). */
++    public static volatile java.util.function.IntPredicate gamepad;
++
++    private DualScreenFlags() { }
++}
+diff --git a/forge-gui-mobile/src/forge/screens/match/views/VPlayerPanel.java b/forge-gui-mobile/src/forge/screens/match/views/VPlayerPanel.java
+index 98fcbe6c..99548b21 100644
+--- a/forge-gui-mobile/src/forge/screens/match/views/VPlayerPanel.java
++++ b/forge-gui-mobile/src/forge/screens/match/views/VPlayerPanel.java
+@@ -334,7 +334,7 @@ public class VPlayerPanel extends FContainer {
+         extraTab = add(new InfoTabExtra());
+         tabs.add(extraTab);
+ 
+-        if (showHand) {
++        if (showHand && !DualScreenFlags.hideTopHand) {
+             setSelectedZone(ZoneType.Hand);
+         }
+         tabStrip = add(new CompactTabStrip());
+diff --git a/forge-gui-mobile/src/forge/screens/match/views/VPrompt.java b/forge-gui-mobile/src/forge/screens/match/views/VPrompt.java
+index ca46aa8e..03fe8888 100644
+--- a/forge-gui-mobile/src/forge/screens/match/views/VPrompt.java
++++ b/forge-gui-mobile/src/forge/screens/match/views/VPrompt.java
+@@ -177,6 +177,11 @@ public class VPrompt extends FContainer {
+         return btnCancel;
+     }
+ 
++    /** Forge Dual: whether there is currently something to undo. */
++    public boolean isUndoRequested() {
++        return undoRequested;
++    }
++
+     public String getMessage() {
+         return message;
+     }
+diff --git a/forge-gui-mobile/src/forge/toolbox/FChoiceList.java b/forge-gui-mobile/src/forge/toolbox/FChoiceList.java
+index 63cb9462..f61594d4 100644
+--- a/forge-gui-mobile/src/forge/toolbox/FChoiceList.java
++++ b/forge-gui-mobile/src/forge/toolbox/FChoiceList.java
+@@ -265,6 +265,20 @@ public class FChoiceList<T> extends FList<T> implements ActivateHandler {
+         onSelectionChange();
+     }
+ 
++    /** Forge Dual: toggle an item from the second screen, honouring the min/max number of choices. */
++    public void dualToggle(int index) {
++        if (index < 0 || index >= getCount()) return;
++        if (getMaxChoices() <= 1) { setSelectedIndex(index); return; }
++        if (selectedIndices.contains(index)) {
++            selectedIndices.remove(Integer.valueOf(index));
++            onSelectionChange();
++        } else if (selectedIndices.size() < getMaxChoices()) {
++            addSelectedIndex(index);
++        }
++    }
++    public boolean dualIsSelected(int index) { return selectedIndices.contains(index); }
++    public String dualText(int index) { return getChoiceText(getItemAt(index)); }
++
+     public void addSelectedIndex(int index) {
+         selectedIndices.add(index);
+         onSelectionChange();
+diff --git a/forge-gui-mobile/src/forge/toolbox/FDialog.java b/forge-gui-mobile/src/forge/toolbox/FDialog.java
+index 6f6ddcd2..73935515 100644
+--- a/forge-gui-mobile/src/forge/toolbox/FDialog.java
++++ b/forge-gui-mobile/src/forge/toolbox/FDialog.java
+@@ -140,6 +140,11 @@ public abstract class FDialog extends FOverlay {
+         }
+     }
+ 
++    /** Forge Dual accessors. */
++    public String dualTitle() { return title; }
++    public int dualButtonCount() { return buttonCount; }
++    public FButton dualButton(int index) { return getButton(index); }
++
+     public boolean isButtonEnabled(int index) {
+         FButton button = getButton(index);
+         return button != null && button.isEnabled();
+diff --git a/forge-gui-mobile/src/forge/toolbox/FOptionPane.java b/forge-gui-mobile/src/forge/toolbox/FOptionPane.java
+index eca54002..9f06f233 100644
+--- a/forge-gui-mobile/src/forge/toolbox/FOptionPane.java
++++ b/forge-gui-mobile/src/forge/toolbox/FOptionPane.java
+@@ -134,6 +134,7 @@ public class FOptionPane extends FDialog {
+         }
+ 
+         final FOptionPane optionPane = new FOptionPane(message, null, title, icon, cardDisplay, options, defaultOption, callback);
++        optionPane.dualCard = card;
+         optionPane.show();
+     }
+ 
+@@ -252,6 +253,11 @@ public class FOptionPane extends FDialog {
+         defaultOption = defaultOption0;
+     }
+ 
++    /** Forge Dual accessors. */
++    public forge.game.card.CardView dualCard;
++    public String dualMessage() { return prompt == null ? null : prompt.getText(); }
++    public FDisplayObject dualDisplayObj() { return displayObj; }
++
+     public void setResult(final int option) {
+         hide();
+         if (callback != null) {
+diff --git a/forge-gui-mobile/src/forge/toolbox/FOverlay.java b/forge-gui-mobile/src/forge/toolbox/FOverlay.java
+index 44e6ab26..469f6665 100644
+--- a/forge-gui-mobile/src/forge/toolbox/FOverlay.java
++++ b/forge-gui-mobile/src/forge/toolbox/FOverlay.java
+@@ -78,10 +78,12 @@ public abstract class FOverlay extends FContainer {
+     };
+ 
+     public void show() {
++        forge.screens.match.views.DualScreenFlags.overlayVersion++;
+         setVisible(true);
+     }
+ 
+     public void hide() {
++        forge.screens.match.views.DualScreenFlags.overlayVersion++;
+         setVisible(false);
+     }
+ 
+diff --git a/forge-gui-mobile/src/forge/toolbox/ListChooser.java b/forge-gui-mobile/src/forge/toolbox/ListChooser.java
+index fd735889..838daf7f 100644
+--- a/forge-gui-mobile/src/forge/toolbox/ListChooser.java
++++ b/forge-gui-mobile/src/forge/toolbox/ListChooser.java
+@@ -225,6 +225,9 @@ public class ListChooser<T> extends FContainer {
+         }
+     }
+ 
++    /** Forge Dual: the choice list, so the second screen can mirror it. */
++    public FChoiceList<T> dualList() { return lstChoices; }
++
+     public void show() {
+         show(null, false);
+     }
+diff --git a/forge-gui/src/main/java/forge/deck/DeckUrlLoader.java b/forge-gui/src/main/java/forge/deck/DeckUrlLoader.java
+index 6ff0d5f3..b95a671f 100644
+--- a/forge-gui/src/main/java/forge/deck/DeckUrlLoader.java
++++ b/forge-gui/src/main/java/forge/deck/DeckUrlLoader.java
+@@ -49,6 +49,29 @@ public final class DeckUrlLoader {
+         return provider.load(normalizedUrl, List.of()).importText();
+     }
+ 
++    /**
++     * Forge Dual: turn pasted or downloaded decklist text (Moxfield, Archidekt, Arena, MTGO or plain lists) into a deck.
++     * Cards Forge doesn't recognise are skipped and reported in {@code skipped} instead of failing the whole import.
++     */
++    public static Deck importDecklistText(final String name, final String text, final List<String> skipped) {
++        final DeckRecognizer recognizer = new DeckRecognizer();
++        recognizer.forceImportBannedAndRestrictedCards();
++        final List<Token> tokens = recognizer.parseCardList(getRecognizableImportLines(recognizer, text.replace("\r", "")));
++        final Deck deck = new Deck(name);
++        for (final Token token : tokens) {
++            final TokenType type = token.getType();
++            if (type == TokenType.UNKNOWN_CARD || type == TokenType.UNSUPPORTED_CARD) {
++                if (skipped != null) skipped.add(token.getText());
++                continue;
++            }
++            if (!token.isTokenForDeck() || type == TokenType.DECK_NAME) {
++                continue;
++            }
++            deck.getOrCreate(token.getTokenSection()).add(token.getCard(), token.getQuantity());
++        }
++        return deck;
++    }
++
+     public static List<DeckProxy> getUrlDecks() {
+         final List<DeckProxy> decks = new ArrayList<>();
+         final StorageImmediatelySerialized<Deck> storage = getStorage();
