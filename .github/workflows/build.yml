@@ -55,6 +55,8 @@ jobs:
         run: |
           git apply --whitespace=nowarn ../patches/forge-dual.patch \
             || { echo "::error::The Forge Dual patch no longer applies to the latest Forge. The previous release keeps working; the patch needs updating."; exit 1; }
+          # let the app know which release it is, for its built-in updater
+          echo "${{ steps.ver.outputs.tag }}" > forge-gui-android/assets/forge-dual-release.txt
 
       - name: Set up Java 17
         if: steps.ver.outputs.skip == 'false'

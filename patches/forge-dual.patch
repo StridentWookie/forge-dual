@@ -22,12 +22,198 @@ index 3a47e731..08cd5fd7 100644
 +    <string name="app_name">Forge Dual</string>
  </resources>
 \ No newline at end of file
+diff --git a/forge-gui-android/src/forge/app/DualUpdater.java b/forge-gui-android/src/forge/app/DualUpdater.java
+new file mode 100644
+index 00000000..97355840
+--- /dev/null
++++ b/forge-gui-android/src/forge/app/DualUpdater.java
+@@ -0,0 +1,180 @@
++package forge.app;
++
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.PackageInstaller;
++import android.net.Uri;
++import android.os.Build;
++import android.provider.Settings;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++
++/**
++ * Forge Dual: updates the app from the latest GitHub release of the Forge Dual repository.
++ * Android itself checks the download is signed with the same key as the installed app and asks the user to confirm.
++ */
++public final class DualUpdater {
++    public static final String REPO = "StridentWookie/forge-dual";
++    private static final String LATEST = "https://api.github.com/repos/" + REPO + "/releases/latest";
++    private static final String ACTION_STATUS = "forge.app.dual.UPDATE_STATUS";
++
++    public interface Listener {
++        void onState(String state, String detail, int progress);
++    }
++
++    public static final class Release {
++        public String tag, apkUrl, apkName;
++        public long size;
++    }
++
++    private DualUpdater() { }
++
++    /** The release tag this build was made from (written by the GitHub build), or null for a local build. */
++    public static String installedTag(Context ctx) {
++        try (InputStream in = ctx.getAssets().open("forge-dual-release.txt")) {
++            String s = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8)).readLine();
++            return s == null || s.trim().isEmpty() ? null : s.trim();
++        } catch (Throwable t) {
++            return null;
++        }
++    }
++
++    /** Blocking: ask GitHub for the newest release. */
++    public static Release latest() throws Exception {
++        HttpURLConnection c = (HttpURLConnection) new URL(LATEST).openConnection();
++        c.setRequestProperty("Accept", "application/vnd.github+json");
++        c.setRequestProperty("User-Agent", "ForgeDual-Updater");
++        c.setConnectTimeout(15000);
++        c.setReadTimeout(20000);
++        int code = c.getResponseCode();
++        if (code != 200) throw new Exception("GitHub answered " + code);
++        StringBuilder sb = new StringBuilder();
++        try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
++            String line;
++            while ((line = r.readLine()) != null) sb.append(line);
++        }
++        JSONObject o = new JSONObject(sb.toString());
++        Release rel = new Release();
++        rel.tag = o.optString("tag_name", "");
++        JSONArray assets = o.optJSONArray("assets");
++        if (assets != null) {
++            for (int i = 0; i < assets.length(); i++) {
++                JSONObject a = assets.getJSONObject(i);
++                String name = a.optString("name", "");
++                if (name.endsWith(".apk")) {
++                    rel.apkName = name;
++                    rel.apkUrl = a.optString("browser_download_url");
++                    rel.size = a.optLong("size", 0);
++                    break;
++                }
++            }
++        }
++        if (rel.apkUrl == null) throw new Exception("The latest release has no APK");
++        return rel;
++    }
++
++    /** True if the release is different from (and not older than) what's installed. Local builds always qualify. */
++    public static boolean isNewer(String installed, String latest) {
++        if (latest == null || latest.isEmpty()) return false;
++        if (installed == null) return true;
++        if (installed.equals(latest)) return false;
++        // tags look like dual-YYYY.MM.DD-<forge commit>-<patch hash>; only the date part orders them
++        String a = latest.length() >= 15 ? latest.substring(0, 15) : latest;
++        String b = installed.length() >= 15 ? installed.substring(0, 15) : installed;
++        return a.compareTo(b) >= 0;
++    }
++
++    /** Blocking: download the APK into the app's cache, reporting progress 0-100. */
++    public static File download(Context ctx, Release rel, Listener l) throws Exception {
++        File out = new File(ctx.getCacheDir(), "forge-dual-update.apk");
++        HttpURLConnection c = (HttpURLConnection) new URL(rel.apkUrl).openConnection();
++        c.setRequestProperty("User-Agent", "ForgeDual-Updater");
++        c.setInstanceFollowRedirects(true);
++        c.setConnectTimeout(15000);
++        c.setReadTimeout(30000);
++        long total = c.getContentLengthLong() > 0 ? c.getContentLengthLong() : rel.size;
++        try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(out)) {
++            byte[] buf = new byte[64 * 1024];
++            long done = 0;
++            int n, lastPct = -1;
++            while ((n = in.read(buf)) > 0) {
++                os.write(buf, 0, n);
++                done += n;
++                int pct = total > 0 ? (int) (done * 100 / total) : 0;
++                if (pct != lastPct) { lastPct = pct; l.onState("downloading", "", pct); }
++            }
++        }
++        if (rel.size > 0 && out.length() != rel.size) throw new Exception("Download was incomplete");
++        return out;
++    }
++
++    /** Whether Android lets Forge Dual install updates (the "Install unknown apps" switch). */
++    public static boolean canInstall(Context ctx) {
++        return Build.VERSION.SDK_INT < 26 || ctx.getPackageManager().canRequestPackageInstalls();
++    }
++
++    /** Opens the system page where the user can allow Forge Dual to install updates. */
++    public static void openInstallPermission(Context ctx) {
++        Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.getPackageName()));
++        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++        ctx.startActivity(i);
++    }
++
++    /** Hands the APK to Android's installer; Android shows its own confirmation. */
++    public static void install(Context ctx, File apk, Listener l) throws Exception {
++        final Context app = ctx.getApplicationContext();
++        PackageInstaller pi = app.getPackageManager().getPackageInstaller();
++        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
++        params.setAppPackageName(app.getPackageName());
++        int id = pi.createSession(params);
++        try (PackageInstaller.Session s = pi.openSession(id)) {
++            try (InputStream in = new FileInputStream(apk); OutputStream out = s.openWrite("forge-dual", 0, apk.length())) {
++                byte[] buf = new byte[64 * 1024];
++                int n;
++                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
++                s.fsync(out);
++            }
++            BroadcastReceiver receiver = new BroadcastReceiver() {
++                @Override public void onReceive(Context c, Intent intent) {
++                    int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
++                    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
++                        Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
++                        if (confirm != null) {
++                            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++                            c.startActivity(confirm);
++                        }
++                        l.onState("confirm", "Confirm the update in Android's installer.", 100);
++                    } else if (status == PackageInstaller.STATUS_SUCCESS) {
++                        l.onState("done", "", 100);
++                    } else {
++                        String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
++                        l.onState("failed", msg == null ? "Install was cancelled or failed." : msg, 0);
++                        try { c.unregisterReceiver(this); } catch (Throwable ignored) {}
++                    }
++                }
++            };
++            IntentFilter filter = new IntentFilter(ACTION_STATUS);
++            if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
++            else app.registerReceiver(receiver, filter);
++            Intent status = new Intent(ACTION_STATUS).setPackage(app.getPackageName());
++            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
++            PendingIntent pending = PendingIntent.getBroadcast(app, id, status, flags);
++            s.commit(pending.getIntentSender());
++        }
++    }
++}
 diff --git a/forge-gui-android/src/forge/app/HandPresentation.java b/forge-gui-android/src/forge/app/HandPresentation.java
 new file mode 100644
-index 00000000..a2c38e75
+index 00000000..3b34a04e
 --- /dev/null
 +++ b/forge-gui-android/src/forge/app/HandPresentation.java
-@@ -0,0 +1,2424 @@
+@@ -0,0 +1,2518 @@
 +package forge.app;
 +
 +import android.app.Presentation;
@@ -992,6 +1178,62 @@ index 00000000..a2c38e75
 +        return st;
 +    }
 +
++    // ================================================================ self-update from GitHub
++
++    private String updState = "";        // "", checking, uptodate, available, downloading, confirm, failed, permission
++    private String updDetail = "";
++    private int updProgress = 0;
++    private DualUpdater.Release updRelease;
++    private String installedTag;
++
++    private void setUpd(String state, String detail, int progress) {
++        handler.post(() -> {
++            updState = state;
++            updDetail = detail == null ? "" : detail;
++            updProgress = progress;
++            view.invalidate();
++        });
++    }
++
++    /** Checks GitHub for a newer release (at most every 6 hours unless forced). */
++    private void checkForUpdate(boolean force) {
++        long now = System.currentTimeMillis();
++        if (!force && now - prefs.getLong("upd_last_check", 0) < 6 * 3600_000L && !updState.isEmpty()) return;
++        if (updState.equals("checking") || updState.equals("downloading")) return;
++        prefs.edit().putLong("upd_last_check", now).apply();
++        if (installedTag == null) installedTag = DualUpdater.installedTag(getContext());
++        setUpd("checking", "", 0);
++        new Thread(() -> {
++            try {
++                DualUpdater.Release r = DualUpdater.latest();
++                updRelease = r;
++                if (DualUpdater.isNewer(installedTag, r.tag)) setUpd("available", r.tag, 0);
++                else setUpd("uptodate", r.tag, 0);
++            } catch (Throwable t) {
++                setUpd("failed", "Couldn't check for updates: " + t.getMessage(), 0);
++            }
++        }).start();
++    }
++
++    private void runUpdate() {
++        final DualUpdater.Release r = updRelease;
++        if (r == null) { checkForUpdate(true); return; }
++        if (!DualUpdater.canInstall(getContext())) {
++            setUpd("permission", "Allow Forge Dual to install updates, then come back and tap Update again.", 0);
++            try { DualUpdater.openInstallPermission(getContext()); } catch (Throwable ignored) {}
++            return;
++        }
++        setUpd("downloading", r.tag, 0);
++        new Thread(() -> {
++            try {
++                File apk = DualUpdater.download(getContext(), r, (st, d, p) -> setUpd(st, r.tag, p));
++                DualUpdater.install(getContext(), apk, (st, d, p) -> setUpd(st, d, p));
++            } catch (Throwable t) {
++                setUpd("failed", "Update failed: " + t.getMessage(), 0);
++            }
++        }).start();
++    }
++
 +    // ================================================================ the view
 +
 +    private static final class PlayerInfo {
@@ -1047,7 +1289,7 @@ index 00000000..a2c38e75
 +        private final List<RectF> hitRects = new ArrayList<>();
 +        private final List<Object> hitTargets = new ArrayList<>();
 +        private static final int BTN_OK = 1, BTN_CANCEL = 2, BTN_UNDO = 3, OPT_HIDE_HAND = 4, OPT_MIRROR = 5;
-+        private static final int HOME_PLAY_AGAIN = 10, HOME_NEW_GAME = 11, HOME_DECKS = 12, HOME_ADVENTURE = 13, HOME_SPOTLIGHT = 14, HOME_IMPORT = 15;
++        private static final int HOME_PLAY_AGAIN = 10, HOME_NEW_GAME = 11, HOME_DECKS = 12, HOME_ADVENTURE = 13, HOME_SPOTLIGHT = 14, HOME_IMPORT = 15, HOME_UPDATE = 16;
 +        private static final int IMP_MOXFIELD = 20, IMP_ARCHIDEKT = 21, IMP_FILES = 22, IMP_BACK = 23, IMP_CLOSE = 24,
 +                IMP_AS_COMMANDER = 25, IMP_AS_CONSTRUCTED = 26, IMP_DISMISS = 27, IMP_CANCEL_PICK = 28;
 +
@@ -1165,6 +1407,10 @@ index 00000000..a2c38e75
 +                        spotlightAt = 0;
 +                        break;
 +                    case HOME_IMPORT: openImport(prefs.getString("import_last_site", MOXFIELD)); break;
++                    case HOME_UPDATE:
++                        if (updState.equals("available") || updState.equals("permission")) runUpdate();
++                        else if (!updState.equals("downloading") && !updState.equals("checking")) checkForUpdate(true);
++                        break;
 +                    case IMP_MOXFIELD: prefs.edit().putString("import_last_site", MOXFIELD).apply(); imp.showFiles = false; openImport(MOXFIELD); break;
 +                    case IMP_ARCHIDEKT: prefs.edit().putString("import_last_site", ARCHIDEKT).apply(); imp.showFiles = false; openImport(ARCHIDEKT); break;
 +                    case IMP_FILES: if (imp.showFiles) { imp.showFiles = false; showWebForState(); } else listDownloads(); break;
@@ -1480,6 +1726,8 @@ index 00000000..a2c38e75
 +        }
 +
 +        private void refreshHome(StringBuilder sig) {
++            checkForUpdate(false);
++            sig.append(updState).append(updProgress).append(updDetail);
 +            try { adventureMode = Forge.isMobileAdventureMode; } catch (Throwable ignored) {}
 +            try { location = adventureMode ? "Adventure" : describe(Forge.getCurrentScreen()); } catch (Throwable ignored) {}
 +            sig.append(location).append(adventureMode);
@@ -1565,6 +1813,37 @@ index 00000000..a2c38e75
 +            return null;
 +        }
 +
++        private void drawUpdatePill(Canvas canvas, float x, float y, int h) {
++            String label;
++            int color = cPanel;
++            switch (updState) {
++                case "checking": label = "Checking for updates\u2026"; break;
++                case "uptodate": label = "Up to date \u2713"; break;
++                case "available": label = "Update available \u2014 tap to install"; color = Color.rgb(46, 120, 70); break;
++                case "downloading": label = "Downloading update " + updProgress + "%"; color = Color.rgb(46, 102, 160); break;
++                case "confirm": label = "Confirm the update on the top screen"; color = Color.rgb(46, 102, 160); break;
++                case "permission": label = "Allow installs, then tap here again"; color = Color.rgb(150, 100, 30); break;
++                case "failed": label = "Update check failed \u2014 tap to retry"; color = Color.rgb(120, 60, 60); break;
++                default: label = "Check for updates"; break;
++            }
++            float ph = h * 0.06f;
++            text.setTextSize(ph * 0.42f);
++            float pw = text.measureText(label) + ph * 0.9f;
++            RectF r = new RectF(x, y, x + pw, y + ph);
++            boolean pressed = Integer.valueOf(HOME_UPDATE).equals(pressedTarget);
++            fill.setColor(pressed ? cPanelHi : color);
++            canvas.drawRoundRect(r, ph / 2, ph / 2, fill);
++            if (updState.equals("downloading")) {
++                fill.setColor(Color.argb(90, 255, 255, 255));
++                canvas.drawRoundRect(new RectF(r.left, r.top, r.left + r.width() * updProgress / 100f, r.bottom), ph / 2, ph / 2, fill);
++            }
++            drawText(canvas, label, r.centerX(), r.centerY() + ph * 0.15f, ph * 0.42f, Color.WHITE, true, Paint.Align.CENTER);
++            addHit(r, HOME_UPDATE);
++            if ((updState.equals("failed") || updState.equals("permission")) && !updDetail.isEmpty()) {
++                drawLayout(canvas, layout(updDetail, h * 0.022f, cDim, false, (int) (getWidth() * 0.5f), 2), x, r.bottom + h * 0.005f);
++            }
++        }
++
 +        private void drawHomeButton(Canvas canvas, RectF r, String title, String sub, int id, int color) {
 +            boolean pressed = Integer.valueOf(id).equals(pressedTarget);
 +            fill.setColor(pressed ? cPanelHi : color);
@@ -1592,6 +1871,7 @@ index 00000000..a2c38e75
 +            drawText(canvas, "Forge Dual", pad, pad + h * 0.045f, h * 0.05f, cText, true, Paint.Align.LEFT);
 +            if (!location.isEmpty())
 +                drawText(canvas, location, w - pad, pad + h * 0.04f, h * 0.032f, cAccent, true, Paint.Align.RIGHT);
++            drawUpdatePill(canvas, pad + w * 0.24f, pad * 0.35f, h);
 +
 +            float top = pad * 2 + h * 0.06f;
 +            float spotW = w * 0.34f;
