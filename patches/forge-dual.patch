@@ -210,10 +210,10 @@ index 00000000..97355840
 +}
 diff --git a/forge-gui-android/src/forge/app/HandPresentation.java b/forge-gui-android/src/forge/app/HandPresentation.java
 new file mode 100644
-index 00000000..1c54676f
+index 00000000..b1753516
 --- /dev/null
 +++ b/forge-gui-android/src/forge/app/HandPresentation.java
-@@ -0,0 +1,2761 @@
+@@ -0,0 +1,2840 @@
 +package forge.app;
 +
 +import android.app.Presentation;
@@ -335,6 +335,8 @@ index 00000000..1c54676f
 +    private static final String PREF_MIRROR_ZOOM = "mirror_zoom";
 +    private static final String PREF_SKIP_AI_WARNING = "skip_ai_warning";
 +    private static final String PREF_SORT_HAND = "sort_hand";
++    private static final String PREF_BIG_COSTS = "big_costs";
++    private static final java.util.regex.Pattern MANA_SYMBOL = java.util.regex.Pattern.compile("\\{([^}]+)\\}");
 +
 +    // ================================================================ pop-up mirroring
 +
@@ -1313,7 +1315,7 @@ index 00000000..1c54676f
 +        private int cardCursor = 0;
 +        private boolean cursorVisible = false;
 +        private int gridCols = 1;
-+        private static final int DLG_ITEM = 100, DLG_BTN = 200, OPT_SKIP_AI = 6, OPT_SORT = 7;
++        private static final int DLG_ITEM = 100, DLG_BTN = 200, OPT_SKIP_AI = 6, OPT_SORT = 7, OPT_COSTS = 9;
 +
 +        // hit targets, rebuilt on every draw
 +        private final List<RectF> hitRects = new ArrayList<>();
@@ -1415,6 +1417,7 @@ index 00000000..1c54676f
 +                if (id >= DLG_BTN && dialog != null) { pressDialogButton(dialog, id - DLG_BTN); return; }
 +                if (id >= DLG_ITEM && dialog != null) { dialogCursor = id - DLG_ITEM; toggleDialogItem(dialog, id - DLG_ITEM); return; }
 +                switch (id) {
++                    case OPT_COSTS: prefs.edit().putBoolean(PREF_BIG_COSTS, !prefs.getBoolean(PREF_BIG_COSTS, true)).apply(); break;
 +                    case OPT_SKIP_AI: prefs.edit().putBoolean(PREF_SKIP_AI_WARNING, !prefs.getBoolean(PREF_SKIP_AI_WARNING, false)).apply(); break;
 +                    case OPT_SORT: prefs.edit().putBoolean(PREF_SORT_HAND, !prefs.getBoolean(PREF_SORT_HAND, true)).apply(); refresh(); break;
 +                    case BTN_OK: pressButton(true); break;
@@ -2595,6 +2598,80 @@ index 00000000..1c54676f
 +            clampScroll(area);
 +        }
 +
++        private int manaColor(String sym) {
++            switch (sym) {
++                case "W": return Color.rgb(248, 240, 200);
++                case "U": return Color.rgb(70, 150, 230);
++                case "B": return Color.rgb(70, 62, 70);
++                case "R": return Color.rgb(225, 80, 60);
++                case "G": return Color.rgb(60, 160, 90);
++                case "C": return Color.rgb(200, 195, 190);
++                case "S": return Color.rgb(180, 220, 240);
++                default: return Color.rgb(190, 186, 182); // generic, X, Y, Z
++            }
++        }
++
++        /** One mana symbol: a coloured disc; hybrid symbols are split, Phyrexian ones carry a small "P". */
++        private void drawManaSymbol(Canvas canvas, String sym, float cx, float cy, float rad) {
++            String[] parts = sym.split("/");
++            boolean phyrexian = parts.length == 2 && parts[1].equals("P");
++            if (parts.length == 2 && !phyrexian) {
++                fill.setColor(manaColor(parts[0]));
++                canvas.drawArc(new RectF(cx - rad, cy - rad, cx + rad, cy + rad), 135, 180, true, fill);
++                fill.setColor(manaColor(parts[1].matches("\\d+") ? "C" : parts[1]));
++                canvas.drawArc(new RectF(cx - rad, cy - rad, cx + rad, cy + rad), 315, 180, true, fill);
++            } else {
++                fill.setColor(manaColor(parts[0]));
++                canvas.drawCircle(cx, cy, rad, fill);
++            }
++            stroke.setColor(Color.argb(200, 0, 0, 0));
++            stroke.setStrokeWidth(rad * 0.12f);
++            canvas.drawCircle(cx, cy, rad, stroke);
++            String label;
++            if (phyrexian) label = "\u03a6";
++            else if (parts.length == 2) label = parts[0].matches("\\d+") ? parts[0] : "";
++            else label = parts[0];
++            if (!label.isEmpty()) {
++                int dark = parts[0].equals("B") ? Color.WHITE : Color.rgb(20, 20, 22);
++                boolean letter = label.matches("[WUBRGCS]");
++                int col = letter ? (parts[0].equals("B") ? Color.argb(200, 255, 255, 255) : Color.argb(170, 0, 0, 0)) : dark;
++                drawText(canvas, label, cx, cy + rad * (letter ? 0.32f : 0.38f), rad * (label.length() > 1 ? 0.95f : letter ? 0.95f : 1.15f), col, true, Paint.Align.CENTER);
++            }
++        }
++
++        /** Big, readable mana cost across the top-right of a card. */
++        private void drawManaCost(Canvas canvas, CardView c, RectF r) {
++            String cost;
++            try {
++                CardView.CardStateView st = c.getCurrentState();
++                if (st.isLand() || st.getManaCost() == null) return;
++                cost = st.getManaCost().toString();
++            } catch (Throwable t) { return; }
++            if (cost == null || cost.isEmpty() || cost.equals("no cost")) return;
++            List<String> syms = new ArrayList<>();
++            java.util.regex.Matcher m = MANA_SYMBOL.matcher(cost);
++            while (m.find()) syms.add(m.group(1).toUpperCase());
++            if (syms.isEmpty()) return;
++            float rad = r.width() * 0.085f;
++            float gap = rad * 0.25f;
++            float total = syms.size() * rad * 2 + (syms.size() - 1) * gap;
++            float maxW = r.width() * 0.92f;
++            if (total > maxW) { // shrink to fit long costs
++                float k = maxW / total;
++                rad *= k; gap *= k; total = maxW;
++            }
++            float right = r.right - r.width() * 0.04f;
++            float cy = r.top + r.width() * 0.04f + rad;
++            RectF bg = new RectF(right - total - rad * 0.45f, cy - rad * 1.25f, right + rad * 0.45f, cy + rad * 1.25f);
++            fill.setColor(Color.argb(215, 10, 10, 12));
++            canvas.drawRoundRect(bg, rad * 1.2f, rad * 1.2f, fill);
++            float cx = right - total + rad;
++            for (String sym : syms) {
++                drawManaSymbol(canvas, sym, cx, cy, rad);
++                cx += rad * 2 + gap;
++            }
++        }
++
 +        private void drawStrip(Canvas canvas) {
 +            int w = getWidth();
 +            float sh = stripH(), pad = sh * 0.08f;
@@ -2720,6 +2797,7 @@ index 00000000..1c54676f
 +                if (pressed) r.inset(-cw * 0.025f, -ch * 0.025f);
 +                boolean sel = selectableIds.contains(c.getId());
 +                drawCard(canvas, c, r, sel || pressed);
++                if (prefs.getBoolean(PREF_BIG_COSTS, true)) drawManaCost(canvas, c, r);
 +                if (cursorVisible && i == cardCursor) {
 +                    stroke.setColor(Color.rgb(90, 220, 255));
 +                    stroke.setStrokeWidth(cw * 0.04f);
@@ -2816,6 +2894,7 @@ index 00000000..1c54676f
 +                {OPT_MIRROR, "Show zoomed cards here", "When you zoom a card on the top screen, also show it large on this screen.",
 +                        prefs.getBoolean(PREF_MIRROR_ZOOM, true)},
 +                {OPT_SORT, "Sort my hand", "Lands first, then by mana value.", prefs.getBoolean(PREF_SORT_HAND, true)},
++                {OPT_COSTS, "Big mana costs", "Show each card's mana cost in large symbols across the top of the card.", prefs.getBoolean(PREF_BIG_COSTS, true)},
 +                {OPT_SKIP_AI, "Skip \u201cAI can't play these cards\u201d", "Closes that notice automatically at the start of a game.",
 +                        prefs.getBoolean(PREF_SKIP_AI_WARNING, false)},
 +            };
