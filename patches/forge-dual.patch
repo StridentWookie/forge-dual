@@ -210,10 +210,10 @@ index 00000000..97355840
 +}
 diff --git a/forge-gui-android/src/forge/app/HandPresentation.java b/forge-gui-android/src/forge/app/HandPresentation.java
 new file mode 100644
-index 00000000..3b34a04e
+index 00000000..1c54676f
 --- /dev/null
 +++ b/forge-gui-android/src/forge/app/HandPresentation.java
-@@ -0,0 +1,2518 @@
+@@ -0,0 +1,2761 @@
 +package forge.app;
 +
 +import android.app.Presentation;
@@ -297,6 +297,10 @@ index 00000000..3b34a04e
 +import forge.card.ColorSet;
 +import forge.item.PaperCard;
 +import forge.game.GameType;
++import forge.game.zone.ZoneType;
++import forge.game.phase.PhaseType;
++import forge.game.combat.CombatView;
++import forge.game.GameEntityView;
 +import forge.deck.DeckFormat;
 +import forge.deck.DeckUrlLoader;
 +import forge.model.FModel;
@@ -519,7 +523,7 @@ index 00000000..3b34a04e
 +    }
 +
 +    private enum Tab {
-+        HAND("Hand"), COMMAND("Command"), GRAVE("Graveyard"), EXILE("Exile"), STACK("Stack"), LOG("Log"), OPTIONS("Options");
++        HAND("Hand"), BOARD("Board"), COMMAND("Command"), GRAVE("Grave"), EXILE("Exile"), STACK("Stack"), LOG("Log"), OPTIONS("Options");
 +        final String label;
 +        Tab(String label) { this.label = label; }
 +    }
@@ -1066,6 +1070,16 @@ index 00000000..3b34a04e
 +        });
 +    }
 +
++    private static void attackWithAll() {
++        if (Gdx.app == null) return;
++        Gdx.app.postRunnable(() -> {
++            try {
++                MatchController.instance.getGameController().alphaStrike();
++                Gdx.graphics.requestRendering();
++            } catch (Throwable ignored) {}
++        });
++    }
++
 +    private static void undo() {
 +        if (Gdx.app == null) return;
 +        Gdx.app.postRunnable(() -> {
@@ -1236,6 +1250,14 @@ index 00000000..3b34a04e
 +
 +    // ================================================================ the view
 +
++    /** One tile on the Board tab: a permanent, or a stack of identical lands. */
++    private static final class BoardEntry {
++        CardView rep;              // the card a tap acts on (for lands: an untapped one if there is one)
++        int count = 1, untapped;
++        boolean land, tapped, attacking, blocking;
++        String section;
++    }
++
 +    private static final class PlayerInfo {
 +        String name = "?"; int life; int hand; int cmdTaken; String counters = ""; boolean lost; boolean active; boolean isMe;
 +    }
@@ -1260,6 +1282,14 @@ index 00000000..3b34a04e
 +        private boolean inGame;
 +        private List<CardView> hand = new ArrayList<>(), command = new ArrayList<>(), grave = new ArrayList<>(), exile = new ArrayList<>();
 +        private List<StackItemView> stack = new ArrayList<>();
++        private List<BoardEntry> board = new ArrayList<>();
++        private List<CardView> boardReps = new ArrayList<>();
++        private String combatLine = "";
++        private boolean canAttackAll;
++        private int lastStackSize = 0;
++        private boolean autoJumped = false;
++        private Tab tabBeforeJump = Tab.HAND;
++        private long stackFlashUntil = 0;
 +        private List<String> log = new ArrayList<>();
 +        private List<PlayerInfo> players = new ArrayList<>();
 +        private String promptMsg = "", okText = "", cancelText = "";
@@ -1288,7 +1318,7 @@ index 00000000..3b34a04e
 +        // hit targets, rebuilt on every draw
 +        private final List<RectF> hitRects = new ArrayList<>();
 +        private final List<Object> hitTargets = new ArrayList<>();
-+        private static final int BTN_OK = 1, BTN_CANCEL = 2, BTN_UNDO = 3, OPT_HIDE_HAND = 4, OPT_MIRROR = 5;
++        private static final int BTN_OK = 1, BTN_CANCEL = 2, BTN_UNDO = 3, OPT_HIDE_HAND = 4, OPT_MIRROR = 5, BTN_ATTACK_ALL = 8;
 +        private static final int HOME_PLAY_AGAIN = 10, HOME_NEW_GAME = 11, HOME_DECKS = 12, HOME_ADVENTURE = 13, HOME_SPOTLIGHT = 14, HOME_IMPORT = 15, HOME_UPDATE = 16;
 +        private static final int IMP_MOXFIELD = 20, IMP_ARCHIDEKT = 21, IMP_FILES = 22, IMP_BACK = 23, IMP_CLOSE = 24,
 +                IMP_AS_COMMANDER = 25, IMP_AS_CONSTRUCTED = 26, IMP_DISMISS = 27, IMP_CANCEL_PICK = 28;
@@ -1370,6 +1400,7 @@ index 00000000..3b34a04e
 +            if (t == null) return;
 +            if (t instanceof Tab) {
 +                tab = (Tab) t;
++                autoJumped = false;
 +                refresh();
 +            } else if (t instanceof CardView) {
 +                selectCard((CardView) t);
@@ -1389,6 +1420,7 @@ index 00000000..3b34a04e
 +                    case BTN_OK: pressButton(true); break;
 +                    case BTN_CANCEL: pressButton(false); break;
 +                    case BTN_UNDO: undo(); break;
++                    case BTN_ATTACK_ALL: attackWithAll(); break;
 +                    case HOME_PLAY_AGAIN:
 +                        showToast("Starting your last game setup\u2026");
 +                        openAndStart(() -> NewGameMenu.NewGameScreen.Constructed.open(), ConstructedScreen.class);
@@ -1469,6 +1501,19 @@ index 00000000..3b34a04e
 +                    sig.append('/');
 +                }
 +                for (StackItemView s : stack) sig.append(s.getId()).append(',');
++                buildBoard(gv, p, sig);
++                // jump to the Stack when an opponent puts something on it, and return when it empties
++                if (stack.size() > lastStackSize && !stack.isEmpty()) {
++                    PlayerView who = null;
++                    try { who = stack.get(0).getActivatingPlayer(); } catch (Throwable ignored) {}
++                    if (who != null && !who.equals(p)) {
++                        if (tab != Tab.STACK) { tabBeforeJump = tab; tab = Tab.STACK; autoJumped = true; }
++                        stackFlashUntil = System.currentTimeMillis() + 2500;
++                        handler.postDelayed(this::invalidate, 2600);
++                    }
++                }
++                if (stack.isEmpty() && autoJumped) { tab = tabBeforeJump; autoJumped = false; }
++                lastStackSize = stack.size();
 +
 +                List<PlayerInfo> ps = new ArrayList<>();
 +                PlayerView turn = null;
@@ -1523,6 +1568,9 @@ index 00000000..3b34a04e
 +                    for (List<CardView> l : Arrays.asList(hand, command, grave, exile)) {
 +                        for (CardView c : l) if (selectable(c)) selectableIds.add(c.getId());
 +                    }
++                    try {
++                        for (CardView c : copy(p.getCards(ZoneType.Battlefield))) if (selectable(c)) selectableIds.add(c.getId());
++                    } catch (Throwable ignored) {}
 +                }
 +                sig.append(isSelecting).append(selectableIds);
 +            }
@@ -1679,6 +1727,7 @@ index 00000000..3b34a04e
 +            canvas.clipRect(content);
 +            switch (tab) {
 +                case HAND: drawCardGrid(canvas, content, hand, "No cards in hand"); break;
++                case BOARD: drawBoard(canvas, content); break;
 +                case COMMAND: drawCardGrid(canvas, content, command, "Command zone is empty"); break;
 +                case GRAVE: drawCardGrid(canvas, content, grave, "Graveyard is empty"); break;
 +                case EXILE: drawCardGrid(canvas, content, exile, "Nothing in exile"); break;
@@ -2362,6 +2411,190 @@ index 00000000..3b34a04e
 +            }
 +        }
 +
++        private int boardCount() {
++            int n = 0;
++            for (BoardEntry e : board) n += e.count;
++            return n;
++        }
++
++        private void buildBoard(GameView gv, PlayerView p, StringBuilder sig) {
++            List<CardView> perms = new ArrayList<>();
++            try { perms = copy(p.getCards(ZoneType.Battlefield)); } catch (Throwable ignored) {}
++            CombatView combat = null;
++            try { combat = gv.getCombat(); } catch (Throwable ignored) {}
++            List<BoardEntry> creatures = new ArrayList<>(), others = new ArrayList<>(), lands = new ArrayList<>();
++            java.util.LinkedHashMap<String, BoardEntry> landGroups = new java.util.LinkedHashMap<>();
++            for (CardView c : perms) {
++                CardView.CardStateView st = c.getCurrentState();
++                boolean tapped = false, land = false, creature = false;
++                try { tapped = c.isTapped(); } catch (Throwable ignored) {}
++                try { land = st.isLand(); creature = st.isCreature(); } catch (Throwable ignored) {}
++                if (land && !creature) {
++                    // stack identical lands; act on an untapped one first
++                    String key = st.getName() + "|" + (c.getCounters() == null || c.getCounters().isEmpty() ? "" : c.getId());
++                    BoardEntry g = landGroups.get(key);
++                    if (g == null) {
++                        g = new BoardEntry();
++                        g.land = true; g.rep = c; g.count = 0; g.section = "Lands";
++                        landGroups.put(key, g);
++                    }
++                    g.count++;
++                    if (!tapped) { g.untapped++; if (g.rep.isTapped()) g.rep = c; }
++                    g.tapped = g.untapped == 0;
++                } else {
++                    BoardEntry e = new BoardEntry();
++                    e.rep = c; e.tapped = tapped; e.untapped = tapped ? 0 : 1;
++                    try { if (combat != null) { e.attacking = combat.isAttacking(c); e.blocking = combat.isBlocking(c); } } catch (Throwable ignored) {}
++                    e.section = creature ? "Creatures" : "Other permanents";
++                    (creature ? creatures : others).add(e);
++                }
++            }
++            lands.addAll(landGroups.values());
++            List<BoardEntry> all = new ArrayList<>();
++            all.addAll(creatures); all.addAll(others); all.addAll(lands);
++            board = all;
++            List<CardView> reps = new ArrayList<>();
++            for (BoardEntry e : all) {
++                reps.add(e.rep);
++                sig.append(e.rep.getId()).append(e.count).append(e.untapped).append(e.attacking).append(e.blocking).append(imageKey(e.rep));
++                try { sig.append(e.rep.getCounters()).append(e.rep.getDamage()); } catch (Throwable ignored) {}
++            }
++            boardReps = reps;
++
++            // combat summary
++            String line = "";
++            try {
++                if (combat != null && combat.getNumAttackers() > 0) {
++                    StringBuilder sb = new StringBuilder();
++                    for (GameEntityView def : combat.getDefenders()) {
++                        int n = 0, blocked = 0;
++                        for (CardView a : combat.getAttackersOf(def)) {
++                            n++;
++                            if (combat.getBlockers(a) != null && !combat.getBlockers(a).isEmpty()) blocked++;
++                        }
++                        if (n == 0) continue;
++                        if (sb.length() > 0) sb.append("   \u00b7   ");
++                        String who = def.equals(p) ? "you" : def.getName();
++                        sb.append(n).append(n == 1 ? " attacker \u2192 " : " attackers \u2192 ").append(who);
++                        if (blocked > 0) sb.append(" (").append(blocked).append(" blocked)");
++                    }
++                    line = sb.toString();
++                }
++            } catch (Throwable ignored) {}
++            combatLine = line;
++            boolean myAttack = false;
++            try { myAttack = gv.getPhase() == PhaseType.COMBAT_DECLARE_ATTACKERS && p.equals(gv.getPlayerTurn()); } catch (Throwable ignored) {}
++            canAttackAll = myAttack;
++            sig.append(combatLine).append(canAttackAll);
++        }
++
++        private void drawChipLabel(Canvas canvas, String label, float x, float y, float size, int bg, int fg, boolean rightAlign) {
++            text.setTextSize(size);
++            text.setFakeBoldText(true);
++            float tw = text.measureText(label);
++            text.setFakeBoldText(false);
++            float padX = size * 0.35f;
++            RectF r = rightAlign ? new RectF(x - tw - padX * 2, y, x, y + size * 1.35f) : new RectF(x, y, x + tw + padX * 2, y + size * 1.35f);
++            fill.setColor(bg);
++            canvas.drawRoundRect(r, size * 0.4f, size * 0.4f, fill);
++            drawText(canvas, label, r.centerX(), r.centerY() + size * 0.36f, size, fg, true, Paint.Align.CENTER);
++        }
++
++        private void drawBoard(Canvas canvas, RectF area) {
++            float w = area.width(), pad = w * 0.012f;
++            if (board.isEmpty()) {
++                contentHeight = 0;
++                drawText(canvas, "You have no permanents yet", area.centerX(), area.centerY(), getHeight() * 0.03f, cDim, false, Paint.Align.CENTER);
++                return;
++            }
++            int n = board.size();
++            int cols = n <= 4 ? 4 : n <= 10 ? 5 : n <= 18 ? 6 : 7; // bigger cards while the board is small
++            float cw = (w - pad * (cols + 1)) / cols, ch = cw * CARD_RATIO;
++            float headH = getHeight() * 0.04f;
++            float sc = scroll[tab.ordinal()];
++            float y = area.top + pad - sc;
++            float startY = y;
++            if (!combatLine.isEmpty()) {
++                fill.setColor(Color.rgb(90, 30, 30));
++                RectF cr = new RectF(area.left + pad, y, area.right - pad, y + headH * 1.2f);
++                canvas.drawRoundRect(cr, headH * 0.3f, headH * 0.3f, fill);
++                drawText(canvas, "Combat:  " + combatLine, cr.left + pad, cr.centerY() + headH * 0.22f, headH * 0.6f, Color.WHITE, true, Paint.Align.LEFT);
++                y += headH * 1.2f + pad;
++            }
++            gridCols = cols;
++            String section = null;
++            int col = 0;
++            float radius = cw * 0.045f;
++            for (int i = 0; i < board.size(); i++) {
++                BoardEntry e = board.get(i);
++                if (!e.section.equals(section)) {
++                    if (section != null && col != 0) { y += ch + pad; col = 0; }
++                    section = e.section;
++                    int cnt = 0;
++                    for (BoardEntry x : board) if (x.section.equals(section)) cnt += x.count;
++                    drawText(canvas, section + "  " + cnt, area.left + pad, y + headH * 0.75f, headH * 0.6f, cDim, true, Paint.Align.LEFT);
++                    y += headH;
++                }
++                float left = area.left + pad + col * (cw + pad);
++                RectF r = new RectF(left, y, left + cw, y + ch);
++                if (r.bottom >= area.top && r.top <= area.bottom) {
++                    CardView c = e.rep;
++                    boolean pressed = c.equals(pressedTarget);
++                    boolean sel = selectableIds.contains(c.getId());
++                    drawCard(canvas, c, r, sel || pressed);
++                    if (e.tapped) {
++                        fill.setColor(Color.argb(140, 0, 0, 0));
++                        canvas.drawRoundRect(r, radius, radius, fill);
++                        drawChipLabel(canvas, "TAPPED", r.centerX() - cw * 0.25f, r.centerY() - ch * 0.06f, cw * 0.1f, Color.argb(220, 40, 40, 48), cDim, false);
++                    }
++                    if (isSelecting && !sel) canvas.drawRoundRect(r, radius, radius, dimPaint);
++                    if (e.attacking) {
++                        stroke.setColor(Color.rgb(235, 80, 70)); stroke.setStrokeWidth(cw * 0.045f);
++                        canvas.drawRoundRect(r, radius, radius, stroke);
++                        drawChipLabel(canvas, "ATTACKING", r.left + cw * 0.04f, r.top + ch * 0.03f, cw * 0.085f, Color.rgb(200, 50, 45), Color.WHITE, false);
++                    } else if (e.blocking) {
++                        stroke.setColor(Color.rgb(80, 150, 235)); stroke.setStrokeWidth(cw * 0.045f);
++                        canvas.drawRoundRect(r, radius, radius, stroke);
++                        drawChipLabel(canvas, "BLOCKING", r.left + cw * 0.04f, r.top + ch * 0.03f, cw * 0.085f, Color.rgb(50, 110, 200), Color.WHITE, false);
++                    }
++                    if (e.land && e.count > 1) {
++                        drawChipLabel(canvas, "\u00d7" + e.count, r.right - cw * 0.04f, r.top + ch * 0.03f, cw * 0.13f, Color.argb(230, 0, 0, 0), Color.WHITE, true);
++                        drawChipLabel(canvas, e.untapped + " untapped", r.left + cw * 0.04f, r.bottom - ch * 0.13f, cw * 0.09f,
++                                Color.argb(230, 0, 0, 0), e.untapped > 0 ? Color.rgb(140, 220, 150) : cDim, false);
++                    }
++                    try {
++                        CardView.CardStateView st = c.getCurrentState();
++                        if (st.isCreature()) {
++                            String pt = st.getPower() + "/" + st.getToughness();
++                            int dmg = c.getDamage();
++                            drawChipLabel(canvas, pt + (dmg > 0 ? "  (" + dmg + " dmg)" : ""), r.right - cw * 0.04f, r.bottom - ch * 0.13f, cw * 0.11f,
++                                    Color.argb(235, 20, 20, 24), dmg > 0 ? Color.rgb(255, 140, 120) : Color.WHITE, true);
++                        }
++                        Multiset<CounterType> counters = c.getCounters();
++                        if (counters != null && !counters.isEmpty()) {
++                            float cy = r.top + ch * (e.attacking || e.blocking ? 0.13f : 0.03f);
++                            for (Multiset.Entry<CounterType> en : counters.entrySet()) {
++                                drawChipLabel(canvas, en.getElement().getName() + " \u00d7" + en.getCount(), r.left + cw * 0.04f, cy, cw * 0.08f,
++                                        Color.argb(230, 120, 80, 20), Color.WHITE, false);
++                                cy += cw * 0.12f;
++                            }
++                        }
++                    } catch (Throwable ignored) {}
++                    if (cursorVisible && i == cardCursor) {
++                        stroke.setColor(Color.rgb(90, 220, 255)); stroke.setStrokeWidth(cw * 0.04f);
++                        canvas.drawRoundRect(r, radius, radius, stroke);
++                    }
++                    RectF hr = new RectF(r);
++                    if (hr.intersect(area)) addHit(hr, c);
++                }
++                col++;
++                if (col >= cols) { col = 0; y += ch + pad; }
++            }
++            if (col != 0) y += ch + pad;
++            contentHeight = (y - startY) + pad;
++            clampScroll(area);
++        }
++
 +        private void drawStrip(Canvas canvas) {
 +            int w = getWidth();
 +            float sh = stripH(), pad = sh * 0.08f;
@@ -2395,6 +2628,7 @@ index 00000000..3b34a04e
 +                case COMMAND: return command;
 +                case GRAVE: return grave;
 +                case EXILE: return exile;
++                case BOARD: return boardReps;
 +                default: return null;
 +            }
 +        }
@@ -2415,7 +2649,11 @@ index 00000000..3b34a04e
 +                    canvas.drawRect(r.left + tw * 0.15f, r.bottom - th * 0.07f, r.right - tw * 0.15f, r.bottom, fill);
 +                }
 +                List<CardView> l = cardsFor(t);
-+                int count = l != null ? l.size() : (t == Tab.STACK ? stack.size() : -1);
++                int count = t == Tab.BOARD ? boardCount() : l != null ? l.size() : (t == Tab.STACK ? stack.size() : -1);
++                if (t == Tab.STACK && System.currentTimeMillis() < stackFlashUntil) {
++                    fill.setColor(Color.argb(120, 90, 160, 255));
++                    canvas.drawRect(r, fill);
++                }
 +                boolean hasSelectable = false;
 +                if (isSelecting && l != null) {
 +                    for (CardView c : l) if (selectableIds.contains(c.getId())) { hasSelectable = true; break; }
@@ -2648,10 +2886,15 @@ index 00000000..3b34a04e
 +            drawButton(canvas, cancel, cancelText, cancelEnabled, BTN_CANCEL, Color.rgb(96, 98, 112));
 +            float msgLeft = ok.right + pad * 2, msgRight = cancel.left - pad * 2;
 +            boolean showUndo = undoAvail && (cancelText == null || !cancelText.toLowerCase().startsWith("undo"));
-+            if (showUndo) {
-+                RectF ur = new RectF(cancel.left - pad - ph * 1.1f, top + pad * 1.6f, cancel.left - pad, h - pad * 1.6f);
++            if (showUndo) { // kept beside OK, away from End Turn
++                RectF ur = new RectF(ok.right + pad, top + pad * 1.6f, ok.right + pad + ph * 1.1f, h - pad * 1.6f);
 +                drawButton(canvas, ur, "Undo", true, BTN_UNDO, Color.rgb(120, 90, 60));
-+                msgRight = ur.left - pad * 2;
++                msgLeft = ur.right + pad * 2;
++            }
++            if (canAttackAll && okEnabled) {
++                RectF ar = new RectF(cancel.left - pad - w * 0.15f, top + pad, cancel.left - pad, h - pad);
++                drawButton(canvas, ar, "Attack\nwith all", true, BTN_ATTACK_ALL, Color.rgb(170, 60, 50));
++                msgRight = ar.left - pad * 2;
 +            }
 +            String msg = promptMsg.replace("\r", "").replaceAll("\\s*\n+\\s*", "  \u00b7  ").trim();
 +            int mw = (int) (msgRight - msgLeft);

@@ -3,7 +3,7 @@
 An unofficial build of [Forge](https://github.com/Card-Forge/forge) for dual-screen Android handhelds such as the AYN Thor.
 The battlefield stays on the top screen; the bottom screen shows:
 
-- your hand, command zone, graveyard, exile, the stack and the game log
+- your hand, battlefield (with lands grouped and combat marked), command zone, graveyard, exile, the stack and the game log
 - Forge's prompts, buttons and pop-up windows
 - a home panel with quick-start buttons and recent results
 - a deck dashboard while you build decks
