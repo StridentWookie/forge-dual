@@ -210,10 +210,10 @@ index 00000000..97355840
 +}
 diff --git a/forge-gui-android/src/forge/app/HandPresentation.java b/forge-gui-android/src/forge/app/HandPresentation.java
 new file mode 100644
-index 00000000..75ac85aa
+index 00000000..830b6ae6
 --- /dev/null
 +++ b/forge-gui-android/src/forge/app/HandPresentation.java
-@@ -0,0 +1,3078 @@
+@@ -0,0 +1,3125 @@
 +package forge.app;
 +
 +import android.app.Presentation;
@@ -449,6 +449,7 @@ index 00000000..75ac85aa
 +                dialog = fd;
 +                String after = fd == null ? "" : fd.key();
 +                if (!before.equals(after)) {
++                    if (fd == null) view.dialogInspect = null;
 +                    if (fd == null || !before.isEmpty() && fd.ref != null && !before.startsWith(String.valueOf(System.identityHashCode(fd.ref)))) {
 +                        view.dialogCursor = 0;
 +                        view.dialogScroll = 0;
@@ -552,9 +553,18 @@ index 00000000..75ac85aa
 +    private FrameLayout root;
 +    private WebView web;
 +
++    /** The bottom screen only takes keyboard focus while the importer's browser is open. */
++    private void setFocusable(boolean focusable) {
++        try {
++            if (focusable) getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
++            else getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
++        } catch (Throwable ignored) {}
++    }
++
 +    @Override
 +    protected void onCreate(Bundle savedInstanceState) {
 +        super.onCreate(savedInstanceState);
++        setFocusable(false);
 +        root = new FrameLayout(getContext());
 +        root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 +        setContentView(root);
@@ -660,6 +670,7 @@ index 00000000..75ac85aa
 +
 +    private void openImport(String url) {
 +        ensureWeb();
++        setFocusable(true);
 +        imp.active = true;
 +        imp.showFiles = false;
 +        web.setVisibility(View.VISIBLE);
@@ -670,6 +681,7 @@ index 00000000..75ac85aa
 +    }
 +
 +    private void closeImport() {
++        setFocusable(false);
 +        imp.active = false;
 +        imp.showFiles = false;
 +        imp.pendingDeck = null;
@@ -1385,6 +1397,7 @@ index 00000000..75ac85aa
 +        float dialogScroll = 0;
 +        private float dialogContentH = 0;
 +        private int cardCursor = 0;
++        private CardView dialogInspect;
 +        private boolean cursorVisible = false;
 +        private int gridCols = 1;
 +        private static final int DLG_ITEM = 100, DLG_BTN = 200, OPT_SKIP_AI = 6, OPT_SORT = 7, OPT_COSTS = 9, DRAFT_PICK = 30;
@@ -1422,7 +1435,12 @@ index 00000000..75ac85aa
 +                }
 +                @Override public boolean onSingleTapUp(MotionEvent e) {
 +                    pressedTarget = null;
-+                    if (dialog != null) { onTap(hit(e.getX(), e.getY())); invalidate(); return true; }
++                    if (dialog != null) {
++                        if (dialogInspect != null) { dialogInspect = null; invalidate(); return true; } // tap closes the large view
++                        onTap(hit(e.getX(), e.getY()));
++                        invalidate();
++                        return true;
++                    }
 +                    if (inspected != null && !inPromptBar(e.getY())) {
 +                        inspected = null; // any tap outside the prompt bar closes the inspector
 +                        invalidate();
@@ -1434,6 +1452,18 @@ index 00000000..75ac85aa
 +                }
 +                @Override public void onLongPress(MotionEvent e) {
 +                    pressedTarget = null;
++                    DialogSnap ds = dialog;
++                    if (ds != null) {
++                        Object t0 = hit(e.getX(), e.getY());
++                        if (t0 instanceof Integer && (Integer) t0 >= DLG_ITEM && (Integer) t0 < DLG_BTN) {
++                            int i = (Integer) t0 - DLG_ITEM;
++                            if (i < ds.itemCards.size() && ds.itemCards.get(i) != null) dialogInspect = ds.itemCards.get(i);
++                        } else if (ds.card != null) {
++                            dialogInspect = ds.card;
++                        }
++                        invalidate();
++                        return;
++                    }
 +                    if (inspected != null) return;
 +                    Object t = hit(e.getX(), e.getY());
 +                    if (t instanceof CardView) inspected = (CardView) t;
@@ -1800,6 +1830,14 @@ index 00000000..75ac85aa
 +            DialogSnap dlg = dialog;
 +            if (dlg != null && !imp.active) {
 +                drawDialog(canvas, dlg);
++                if (dialogInspect != null) {
++                    hitRects.clear();
++                    hitTargets.clear();
++                    CardView keep = inspected;
++                    inspected = dialogInspect;
++                    drawInspector(canvas, new RectF(0, 0, w, h));
++                    inspected = keep;
++                }
 +                return;
 +            }
 +
@@ -2333,6 +2371,11 @@ index 00000000..75ac85aa
 +                        if (list) toggleDialogItem(d, dialogCursor); else pressDialogButton(d, dialogCursor);
 +                        break;
 +                    case KeyEvent.KEYCODE_BUTTON_X: pressDialogButton(d, 0); break;
++                    case KeyEvent.KEYCODE_BUTTON_Y:
++                        if (dialogInspect != null) dialogInspect = null;
++                        else if (list && dialogCursor < d.itemCards.size() && d.itemCards.get(dialogCursor) != null) dialogInspect = d.itemCards.get(dialogCursor);
++                        else if (d.card != null) dialogInspect = d.card;
++                        break;
 +                    case KeyEvent.KEYCODE_BUTTON_B: if (!d.buttons.isEmpty()) pressDialogButton(d, d.buttons.size() - 1); break;
 +                    default: break;
 +                }
@@ -2410,6 +2453,10 @@ index 00000000..75ac85aa
 +                StaticLayout ml = layout(d.message, h * 0.03f, cText, false, tw, hasList ? 4 : 12);
 +                drawLayout(canvas, ml, textLeft, y);
 +                y += ml.getHeight() + pad * 0.5f;
++            }
++            if (!d.itemCards.isEmpty() && d.itemCards.get(0) != null) {
++                drawText(canvas, "Hold a card to see it full size", textLeft, y + h * 0.028f, h * 0.024f, cDim, false, Paint.Align.LEFT);
++                y += h * 0.04f;
 +            }
 +            if (d.maxChoices > 1) {
 +                int selCount = 0;
