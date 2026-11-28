@@ -210,10 +210,10 @@ index 00000000..97355840
 +}
 diff --git a/forge-gui-android/src/forge/app/HandPresentation.java b/forge-gui-android/src/forge/app/HandPresentation.java
 new file mode 100644
-index 00000000..b1753516
+index 00000000..75ac85aa
 --- /dev/null
 +++ b/forge-gui-android/src/forge/app/HandPresentation.java
-@@ -0,0 +1,2840 @@
+@@ -0,0 +1,3078 @@
 +package forge.app;
 +
 +import android.app.Presentation;
@@ -373,7 +373,7 @@ index 00000000..b1753516
 +
 +    /** Runs on Forge's thread. */
 +    private DialogSnap snapDialog() {
-+        if (!(Forge.getCurrentScreen() instanceof MatchScreen)) return null;
++        if (Forge.isMobileAdventureMode && !(Forge.getCurrentScreen() instanceof MatchScreen)) return null; // Adventure draws its own menus
 +        FOverlay top = FOverlay.getTopOverlay();
 +        if (top == null || !top.isVisible()) return null;
 +        DialogSnap d = new DialogSnap();
@@ -1128,6 +1128,70 @@ index 00000000..b1753516
 +        CardView selected;
 +        String selectedName = "";
 +        int selectedInDeck;
++        // draft picking
++        List<PaperCard> pack;
++        final List<CardView> packViews = new ArrayList<>();
++        String packCaption = "";
++    }
++
++    /** Snapshot of the Adventure player, read on Forge's thread (never modified). */
++    private static final class AdventureSnap {
++        String name = "";
++        int life, maxLife, gold, shards;
++        String colors = "";
++        String deckName = "";
++        int deckCards;
++        final int[] curve = new int[8];
++        final List<String> items = new ArrayList<>();
++        final List<String[]> quests = new ArrayList<>(); // {quest name, current stage}
++    }
++
++    private volatile AdventureSnap adventure;
++    private long adventureRequested = 0;
++
++    /** Runs on Forge's thread. */
++    private static AdventureSnap snapAdventure() {
++        forge.adventure.player.AdventurePlayer pl = forge.adventure.util.Current.player();
++        if (pl == null) return null;
++        AdventureSnap a = new AdventureSnap();
++        a.name = String.valueOf(pl.getName());
++        a.life = pl.getLife();
++        a.maxLife = pl.getMaxLife();
++        a.gold = pl.getGold();
++        a.shards = pl.getShards();
++        try { a.colors = pl.getColorIdentityLong(); } catch (Throwable ignored) {}
++        try {
++            Deck d = pl.getSelectedDeck();
++            if (d != null) {
++                a.deckName = d.getName() == null ? "" : d.getName();
++                for (Map.Entry<PaperCard, Integer> e : d.getMain()) {
++                    a.deckCards += e.getValue();
++                    CardRules r = e.getKey().getRules();
++                    if (r == null || r.getType().isLand()) continue;
++                    int mv = r.getManaCost() == null ? 0 : r.getManaCost().getCMC();
++                    a.curve[Math.min(7, mv)] += e.getValue();
++                }
++            }
++        } catch (Throwable ignored) {}
++        try {
++            for (Long id : pl.getEquippedItems()) {
++                forge.adventure.data.ItemData it = pl.getEquippedItem(id);
++                if (it != null && it.name != null) a.items.add(it.name);
++            }
++        } catch (Throwable ignored) {}
++        try {
++            for (forge.adventure.data.AdventureQuestData q : pl.getQuests()) {
++                String stage = "";
++                try {
++                    for (forge.adventure.data.AdventureQuestStage st : q.getActiveStages()) {
++                        stage = st.description != null && !st.description.isEmpty() ? st.description : st.name;
++                        break;
++                    }
++                } catch (Throwable ignored) {}
++                a.quests.add(new String[] {String.valueOf(q.getName()), stage});
++            }
++        } catch (Throwable ignored) {}
++        return a;
 +    }
 +
 +    private volatile DeckStats deckStats;
@@ -1182,6 +1246,14 @@ index 00000000..b1753516
 +        st.target = st.commander ? 100 : (ed.isLimitedEditor() ? 40 : 60);
 +        try {
 +            if (gt != null && gt.getDeckFormat() != null) st.problem = gt.getDeckFormat().getDeckConformanceProblem(deck);
++        } catch (Throwable ignored) {}
++        try {
++            List<PaperCard> pack = ed.dualDraftPack();
++            if (pack != null && !pack.isEmpty()) {
++                st.pack = pack;
++                st.packCaption = ed.dualDraftCaption();
++                for (PaperCard pc : pack) st.packViews.add(CardView.getCardForUi(pc));
++            }
 +        } catch (Throwable ignored) {}
 +        try {
 +            PaperCard sel = ed.dualSelectedCard();
@@ -1315,7 +1387,8 @@ index 00000000..b1753516
 +        private int cardCursor = 0;
 +        private boolean cursorVisible = false;
 +        private int gridCols = 1;
-+        private static final int DLG_ITEM = 100, DLG_BTN = 200, OPT_SKIP_AI = 6, OPT_SORT = 7, OPT_COSTS = 9;
++        private static final int DLG_ITEM = 100, DLG_BTN = 200, OPT_SKIP_AI = 6, OPT_SORT = 7, OPT_COSTS = 9, DRAFT_PICK = 30;
++        private PaperCard draftSelected;
 +
 +        // hit targets, rebuilt on every draw
 +        private final List<RectF> hitRects = new ArrayList<>();
@@ -1411,12 +1484,20 @@ index 00000000..b1753516
 +            } else if (t instanceof File) {
 +                openFile((File) t);
 +            } else if (t instanceof PaperCard) {
-+                chooseCommander((PaperCard) t);
++                DeckStats ds = deckStats;
++                if (!imp.active && ds != null && ds.pack != null) {
++                    // first tap selects, second tap (or the Pick button) takes it
++                    if (t.equals(draftSelected)) pickDraftCard((PaperCard) t);
++                    else draftSelected = (PaperCard) t;
++                } else {
++                    chooseCommander((PaperCard) t);
++                }
 +            } else if (t instanceof Integer) {
 +                int id = (Integer) t;
 +                if (id >= DLG_BTN && dialog != null) { pressDialogButton(dialog, id - DLG_BTN); return; }
 +                if (id >= DLG_ITEM && dialog != null) { dialogCursor = id - DLG_ITEM; toggleDialogItem(dialog, id - DLG_ITEM); return; }
 +                switch (id) {
++                    case DRAFT_PICK: if (draftSelected != null) pickDraftCard(draftSelected); break;
 +                    case OPT_COSTS: prefs.edit().putBoolean(PREF_BIG_COSTS, !prefs.getBoolean(PREF_BIG_COSTS, true)).apply(); break;
 +                    case OPT_SKIP_AI: prefs.edit().putBoolean(PREF_SKIP_AI_WARNING, !prefs.getBoolean(PREF_SKIP_AI_WARNING, false)).apply(); break;
 +                    case OPT_SORT: prefs.edit().putBoolean(PREF_SORT_HAND, !prefs.getBoolean(PREF_SORT_HAND, true)).apply(); refresh(); break;
@@ -1594,11 +1675,21 @@ index 00000000..b1753516
 +                    }
 +                    DeckStats st = deckStats;
 +                    if (st != null) {
++                        sig.append(st.pack == null ? "nopack" : st.packCaption + st.pack.size() + st.pack);
 +                        sig.append("deck").append(st.name).append(st.total).append(st.problem).append(st.selectedName)
 +                                .append(st.selectedInDeck).append(Arrays.toString(st.curve)).append(st.lands).append(st.commanders);
 +                    }
 +                } else {
 +                    refreshHome(sig);
++                    if (adventureMode) {
++                        long nowMs = System.currentTimeMillis();
++                        if (nowMs - adventureRequested > 1000 && Gdx.app != null) {
++                            adventureRequested = nowMs;
++                            Gdx.app.postRunnable(() -> { try { adventure = snapAdventure(); } catch (Throwable ignored) {} });
++                        }
++                        AdventureSnap a = adventure;
++                        if (a != null) sig.append("adv").append(a.life).append(a.gold).append(a.shards).append(a.deckName).append(a.deckCards).append(a.items).append(a.quests.size());
++                    }
 +                }
 +            }
 +            inEditor = editorNow;
@@ -1707,7 +1798,7 @@ index 00000000..b1753516
 +            canvas.drawRect(0, 0, w, h, fill);
 +
 +            DialogSnap dlg = dialog;
-+            if (dlg != null) {
++            if (dlg != null && !imp.active) {
 +                drawDialog(canvas, dlg);
 +                return;
 +            }
@@ -1717,7 +1808,10 @@ index 00000000..b1753516
 +                return;
 +            }
 +            if (!inGame) {
-+                if (inEditor && deckStats != null) drawDeckDashboard(canvas, deckStats);
++                DeckStats ds = deckStats;
++                if (inEditor && ds != null && ds.pack != null) drawDraftPick(canvas, ds);
++                else if (inEditor && ds != null) drawDeckDashboard(canvas, ds);
++                else if (adventureMode && adventure != null) drawAdventure(canvas, adventure);
 +                else drawHome(canvas);
 +                return;
 +            }
@@ -2672,6 +2766,150 @@ index 00000000..b1753516
 +            }
 +        }
 +
++        private void pickDraftCard(PaperCard pc) {
++            draftSelected = null;
++            if (Gdx.app == null) return;
++            Gdx.app.postRunnable(() -> {
++                try {
++                    FScreen cur = Forge.getCurrentScreen();
++                    if (cur instanceof FDeckEditor) ((FDeckEditor) cur).dualDraftPick(pc);
++                    Gdx.graphics.requestRendering();
++                } catch (Throwable ignored) {}
++            });
++            deckStatsRequested = 0;
++            invalidate();
++        }
++
++        private void drawMiniCurve(Canvas canvas, int[] curve, RectF r, int color) {
++            int max = 1;
++            for (int v : curve) max = Math.max(max, v);
++            float slot = r.width() / 8f, lab = getHeight() * 0.03f;
++            for (int i = 0; i < 8; i++) {
++                float bh = curve[i] == 0 ? 0 : Math.max(2, (r.height() - lab) * curve[i] / max);
++                RectF b = new RectF(r.left + i * slot + slot * 0.18f, r.bottom - lab - bh, r.left + (i + 1) * slot - slot * 0.18f, r.bottom - lab);
++                fill.setColor(color);
++                canvas.drawRoundRect(b, slot * 0.1f, slot * 0.1f, fill);
++                if (curve[i] > 0) drawText(canvas, String.valueOf(curve[i]), b.centerX(), b.top - 3, getHeight() * 0.02f, cText, true, Paint.Align.CENTER);
++                drawText(canvas, i == 7 ? "7+" : String.valueOf(i), b.centerX(), r.bottom - 2, getHeight() * 0.02f, cDim, false, Paint.Align.CENTER);
++            }
++        }
++
++        private void drawDraftPick(Canvas canvas, DeckStats st) {
++            int w = getWidth(), h = getHeight();
++            float pad = h * 0.02f;
++            drawText(canvas, "Draft  \u00b7  " + st.packCaption, pad, pad + h * 0.04f, h * 0.045f, cText, true, Paint.Align.LEFT);
++            drawText(canvas, st.total + " picked", w - pad, pad + h * 0.04f, h * 0.03f, cAccent, true, Paint.Align.RIGHT);
++
++            float gridRight = w * 0.71f;
++            RectF area = new RectF(pad, pad * 2 + h * 0.05f, gridRight, h - pad - h * 0.11f);
++            int n = st.packViews.size();
++            float gp = pad * 0.5f;
++            float best = 0; int bestCols = n;
++            for (int rows = 1; rows <= 4; rows++) {
++                int cols = (int) Math.ceil(n / (double) rows);
++                float cw = Math.min((area.width() - gp * (cols - 1)) / cols, ((area.height() - gp * (rows - 1)) / rows) / CARD_RATIO);
++                if (cw > best) { best = cw; bestCols = cols; }
++            }
++            float cw = best, ch = cw * CARD_RATIO;
++            int rows = (int) Math.ceil(n / (double) bestCols);
++            float top = area.top + (area.height() - (rows * ch + (rows - 1) * gp)) / 2f;
++            for (int i = 0; i < n; i++) {
++                int row = i / bestCols, col = i % bestCols;
++                int inRow = Math.min(bestCols, n - row * bestCols);
++                float rowW = inRow * cw + (inRow - 1) * gp;
++                float left = area.left + (area.width() - rowW) / 2f + col * (cw + gp);
++                RectF r = new RectF(left, top + row * (ch + gp), left + cw, top + row * (ch + gp) + ch);
++                PaperCard pc = st.pack.get(i);
++                drawCard(canvas, st.packViews.get(i), r, pc.equals(draftSelected));
++                if (prefs.getBoolean(PREF_BIG_COSTS, true)) drawManaCost(canvas, st.packViews.get(i), r);
++                addHit(r, pc);
++            }
++
++            RectF pb = new RectF(pad, h - pad - h * 0.1f, gridRight, h - pad);
++            if (draftSelected != null) {
++                drawButton(canvas, pb, "Pick " + draftSelected.getName(), true, DRAFT_PICK, cOk);
++            } else {
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(pb, pb.height() * 0.18f, pb.height() * 0.18f, fill);
++                drawText(canvas, "Tap a card to choose it, tap again to pick it", pb.centerX(), pb.centerY() + h * 0.012f, h * 0.03f, cDim, true, Paint.Align.CENTER);
++            }
++
++            float rx = gridRight + pad * 1.5f, rw = w - rx - pad;
++            float y = pad * 2 + h * 0.08f;
++            drawText(canvas, "Your picks", rx, y, h * 0.03f, cText, true, Paint.Align.LEFT);
++            drawMiniCurve(canvas, st.curve, new RectF(rx, y + pad, rx + rw, y + pad + h * 0.2f), Color.rgb(74, 140, 210));
++            y += h * 0.27f;
++            drawText(canvas, "Colours", rx, y, h * 0.028f, cText, true, Paint.Align.LEFT);
++            int[] cc = {Color.rgb(240, 230, 190), Color.rgb(80, 150, 230), Color.rgb(120, 110, 120), Color.rgb(225, 90, 70), Color.rgb(80, 170, 100), Color.rgb(170, 170, 180)};
++            String[] cn = {"W", "U", "B", "R", "G", "C"};
++            int cmax = 1;
++            for (int v : st.colors) cmax = Math.max(cmax, v);
++            for (int i = 0; i < 6; i++) {
++                float by = y + pad + i * h * 0.045f;
++                drawText(canvas, cn[i], rx, by + h * 0.028f, h * 0.026f, cDim, true, Paint.Align.LEFT);
++                RectF bg = new RectF(rx + rw * 0.12f, by + h * 0.008f, rx + rw * 0.85f, by + h * 0.034f);
++                fill.setColor(cPanel);
++                canvas.drawRoundRect(bg, 6, 6, fill);
++                fill.setColor(cc[i]);
++                canvas.drawRoundRect(new RectF(bg.left, bg.top, bg.left + bg.width() * st.colors[i] / cmax, bg.bottom), 6, 6, fill);
++                drawText(canvas, String.valueOf(st.colors[i]), rx + rw, by + h * 0.028f, h * 0.024f, cText, true, Paint.Align.RIGHT);
++            }
++            y += pad + 6 * h * 0.045f + pad;
++            drawLayout(canvas, layout("Creatures " + st.creatures + "  \u00b7  Instants & sorceries " + (st.instants + st.sorceries)
++                    + "  \u00b7  Other " + (st.artifacts + st.enchantments + st.planeswalkers), h * 0.022f, cDim, false, (int) rw, 3), rx, y);
++        }
++
++        private void drawAdventure(Canvas canvas, AdventureSnap a) {
++            int w = getWidth(), h = getHeight();
++            float pad = h * 0.03f;
++            drawText(canvas, a.name.isEmpty() ? "Adventure" : a.name, pad, pad + h * 0.045f, h * 0.05f, cText, true, Paint.Align.LEFT);
++            if (!a.colors.isEmpty()) drawText(canvas, a.colors, w - pad, pad + h * 0.04f, h * 0.03f, cAccent, true, Paint.Align.RIGHT);
++
++            float y = pad * 2 + h * 0.06f;
++            RectF lifeBg = new RectF(pad, y, w * 0.55f, y + h * 0.06f);
++            fill.setColor(cPanel);
++            canvas.drawRoundRect(lifeBg, lifeBg.height() / 2, lifeBg.height() / 2, fill);
++            float frac = a.maxLife > 0 ? Math.max(0, Math.min(1f, a.life / (float) a.maxLife)) : 0;
++            fill.setColor(frac < 0.3f ? Color.rgb(210, 70, 60) : Color.rgb(60, 170, 90));
++            canvas.drawRoundRect(new RectF(lifeBg.left, lifeBg.top, lifeBg.left + lifeBg.width() * frac, lifeBg.bottom), lifeBg.height() / 2, lifeBg.height() / 2, fill);
++            drawText(canvas, "Life " + a.life + " / " + a.maxLife, lifeBg.centerX(), lifeBg.centerY() + h * 0.012f, h * 0.032f, Color.WHITE, true, Paint.Align.CENTER);
++            drawText(canvas, "Gold " + a.gold, w * 0.6f, y + h * 0.045f, h * 0.036f, Color.rgb(255, 205, 80), true, Paint.Align.LEFT);
++            drawText(canvas, "Shards " + a.shards, w * 0.8f, y + h * 0.045f, h * 0.036f, Color.rgb(150, 200, 255), true, Paint.Align.LEFT);
++
++            y += h * 0.1f;
++            RectF deck = new RectF(pad, y, w * 0.5f - pad * 0.5f, h - pad);
++            fill.setColor(cPanel);
++            canvas.drawRoundRect(deck, h * 0.02f, h * 0.02f, fill);
++            drawText(canvas, "Deck", deck.left + pad, deck.top + h * 0.05f, h * 0.03f, cDim, true, Paint.Align.LEFT);
++            drawLayout(canvas, layout(a.deckName.isEmpty() ? "No deck selected" : a.deckName, h * 0.036f, cText, true, (int) (deck.width() - pad * 2), 2),
++                    deck.left + pad, deck.top + h * 0.065f);
++            drawText(canvas, a.deckCards + " cards", deck.left + pad, deck.top + h * 0.17f, h * 0.028f, cAccent, false, Paint.Align.LEFT);
++            drawMiniCurve(canvas, a.curve, new RectF(deck.left + pad, deck.top + h * 0.2f, deck.right - pad, deck.top + h * 0.42f), Color.rgb(74, 140, 210));
++            float iy = deck.top + h * 0.48f;
++            drawText(canvas, "Equipped", deck.left + pad, iy, h * 0.03f, cDim, true, Paint.Align.LEFT);
++            String items = a.items.isEmpty() ? "Nothing equipped" : TextUtils.join(", ", a.items);
++            drawLayout(canvas, layout(items, h * 0.027f, cText, false, (int) (deck.width() - pad * 2), 6), deck.left + pad, iy + h * 0.015f);
++
++            RectF qa = new RectF(w * 0.5f + pad * 0.5f, y, w - pad, h - pad);
++            fill.setColor(cPanel);
++            canvas.drawRoundRect(qa, h * 0.02f, h * 0.02f, fill);
++            drawText(canvas, "Quests", qa.left + pad, qa.top + h * 0.05f, h * 0.03f, cDim, true, Paint.Align.LEFT);
++            float qy = qa.top + h * 0.075f;
++            if (a.quests.isEmpty()) drawText(canvas, "No active quests", qa.left + pad, qy + h * 0.03f, h * 0.028f, cDim, false, Paint.Align.LEFT);
++            for (String[] q : a.quests) {
++                if (qy > qa.bottom - h * 0.08f) break;
++                StaticLayout nl = layout(q[0], h * 0.03f, cText, true, (int) (qa.width() - pad * 2), 2);
++                drawLayout(canvas, nl, qa.left + pad, qy);
++                qy += nl.getHeight() + h * 0.005f;
++                if (!q[1].isEmpty()) {
++                    StaticLayout sl = layout(q[1], h * 0.024f, cDim, false, (int) (qa.width() - pad * 2), 3);
++                    drawLayout(canvas, sl, qa.left + pad, qy);
++                    qy += sl.getHeight();
++                }
++                qy += h * 0.02f;
++            }
++        }
++
 +        private void drawStrip(Canvas canvas) {
 +            int w = getWidth();
 +            float sh = stripH(), pad = sh * 0.08f;
@@ -3166,10 +3404,10 @@ index 5c10eb15..6c14009f 100644
          if (activateHandler != null) {
              currentActivateAction = activateHandler.getActivateAction(currentIndex);
 diff --git a/forge-gui-mobile/src/forge/deck/FDeckEditor.java b/forge-gui-mobile/src/forge/deck/FDeckEditor.java
-index 603d078e..93e17e96 100644
+index 603d078e..d652facd 100644
 --- a/forge-gui-mobile/src/forge/deck/FDeckEditor.java
 +++ b/forge-gui-mobile/src/forge/deck/FDeckEditor.java
-@@ -1119,6 +1119,24 @@ public class FDeckEditor extends TabPageScreen<FDeckEditor> {
+@@ -1119,6 +1119,59 @@ public class FDeckEditor extends TabPageScreen<FDeckEditor> {
      public boolean isLimitedEditor() {
          return editorConfig.isLimited();
      }
@@ -3185,6 +3423,41 @@ index 603d078e..93e17e96 100644
 +            }
 +        }
 +        return null;
++    }
++
++    /** Forge Dual: the draft pack waiting for a pick, or null when not drafting / waiting for the next pack. */
++    public List<PaperCard> dualDraftPack() {
++        for (TabPage<FDeckEditor> page : tabPages) {
++            if (page instanceof DraftPackPage) {
++                DraftPackPage dp = (DraftPackPage) page;
++                if (dp.cardManager == null || !dp.cardManager.isEnabled() || dp.draftingFaceDown) return null;
++                List<PaperCard> out = new ArrayList<>();
++                for (Map.Entry<PaperCard, Integer> e : dp.cardManager.getPool()) {
++                    for (int i = 0; i < e.getValue(); i++) out.add(e.getKey());
++                }
++                return out;
++            }
++        }
++        return null;
++    }
++
++    /** Forge Dual: caption of the pack page, e.g. "Pack 1". */
++    public String dualDraftCaption() {
++        for (TabPage<FDeckEditor> page : tabPages) {
++            if (page instanceof DraftPackPage) return page.getCaption();
++        }
++        return "";
++    }
++
++    /** Forge Dual: pick a card from the current pack, exactly like activating it on the pack page. */
++    public boolean dualDraftPick(PaperCard card) {
++        for (TabPage<FDeckEditor> page : tabPages) {
++            if (page instanceof DraftPackPage) {
++                ((DraftPackPage) page).onCardActivated(card);
++                return true;
++            }
++        }
++        return false;
 +    }
 +
 +    /** Forge Dual: the game type this editor builds decks for. */

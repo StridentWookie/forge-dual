@@ -6,7 +6,8 @@ The battlefield stays on the top screen; the bottom screen shows:
 - your hand, battlefield (with lands grouped and combat marked), command zone, graveyard, exile, the stack and the game log
 - Forge's prompts, buttons and pop-up windows
 - a home panel with quick-start buttons and recent results
-- a deck dashboard while you build decks
+- a deck dashboard while you build decks, and the current pack with your picks' curve and colours while you draft
+- an Adventure status panel (life, gold, shards, deck, equipped items and quests) on the Adventure map
 - an in-app browser for importing decks from Moxfield and Archidekt
 - a built-in updater: the home panel checks this repository's latest release and installs it with one tap
 
